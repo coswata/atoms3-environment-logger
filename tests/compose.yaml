@@ -1,0 +1,32 @@
+services:
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: example
+      MYSQL_USER: tester
+      MYSQL_PASSWORD: ${TEST_DB_PASSWORD:?}
+      MYSQL_ROOT_PASSWORD: ${TEST_ROOT_PASSWORD:?}
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql --protocol=TCP -h127.0.0.1 -utester example -e 'SELECT 1'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+  web:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ENV_LOGGER_CONFIG: /app/tests/site.php
+      TEST_DB_PASSWORD: ${TEST_DB_PASSWORD:?}
+      TEST_KEY: ${TEST_KEY:?}
+      NEXT_KEY: ${NEXT_KEY:?}
+      TEST_VIEWER: ${TEST_VIEWER:?}
+    volumes:
+      # 実設定が手元にあってもコンテナに渡さない。
+      - ../server/src:/app/server/src:ro
+      - ../server/public:/app/server/public:ro
+      - ../server/config.example.php:/app/server/config.example.php:ro
+      - .:/app/tests:ro
+    ports:
+      - "127.0.0.1::8080"

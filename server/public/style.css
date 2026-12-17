@@ -1,0 +1,54 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: #f3f6f5; color: #192e30;
+  font: 14px/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+}
+main { width: min(1160px, 94%); margin: auto; padding: 28px 0; }
+header, .actions, .bar, h1, .legend, .legend span { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+header, .bar { justify-content: space-between; }
+header { margin-bottom: 24px; }
+h1, h2, h3, dl, dd { margin: 0; }
+h1 { font-size: 23px; }
+h1 svg { width: 34px; }
+h2 { font-size: 18px; }
+h3 { font-size: 16px; }
+small, label, footer, dt, .bar > span, .legend { font-size: 13px; color: #52676a; font-weight: 500; }
+button, select {
+  color: inherit; background: white; border: 1px solid #ccd9d6; border-radius: 8px;
+  padding: 8px 14px; font: inherit; cursor: pointer;
+}
+select { max-width: min(58vw, 280px); }
+button:hover { background: #e1eeea; }
+button:disabled { opacity: .6; }
+#periods { display: flex; border-radius: 9px; padding: 3px; background: #dfe8e5; }
+#periods button { border: 0; background: transparent; min-width: 64px; }
+#periods [aria-pressed=true] { background: #11665b; color: white; }
+input { accent-color: #11665b; vertical-align: middle; }
+#status:empty { display: none; }
+#status { color: #8c4312; }
+#current, article { border: 1px solid #dce6e3; background: white; border-radius: 16px; padding: 20px 22px; }
+#received { color: #1a3837; margin-left: 5px; }
+dl { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; margin-top: 18px; }
+dl div + div { border-left: 1px solid #dde6e4; padding-left: 20px; }
+dd { font-size: clamp(24px, 2.6vw, 32px); font-weight: 600; letter-spacing: -.025em; }
+dd small { margin-left: 6px; }
+.history { margin: 24px 0 12px; }
+#interval { margin-left: 6px; }
+#charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+canvas { width: 100%; height: 204px; display: block; margin-top: 10px; }
+.legend { gap: 4px 14px; margin-top: 8px; font-size: 12px; }
+.legend span { gap: 5px; }
+.legend span::before { content: ""; width: 10px; height: 3px; background: currentColor; }
+footer { margin: 16px 0; }
+@media (max-width: 840px) {
+  #charts { grid-template-columns: 1fr; }
+  dl { grid-template-columns: repeat(3, 1fr); }
+  dl div + div { border: 0; padding: 0; }
+}
+@media (max-width: 560px) {
+  main { padding: 16px 0; }
+  #current, article { padding: 16px; }
+  dl { grid-template-columns: repeat(2, 1fr); }
+  #periods button { padding: 7px 9px; min-width: 48px; }
+  .bar { gap: 6px; }
+}

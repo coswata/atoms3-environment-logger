@@ -1,0 +1,27 @@
+# 実設定と秘密情報
+config.php
+config.local.php
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.htpasswd
+device.conf
+device_config.txt
+secrets.h
+
+# ビルド、開発環境、OS
+.pio/
+.pioenvs/
+.piolibdeps/
+.vscode/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+device-settings.txt
+*.device-settings.txt
+*.bin

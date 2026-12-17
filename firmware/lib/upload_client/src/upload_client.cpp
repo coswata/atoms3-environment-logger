@@ -1,0 +1,206 @@
+#include "upload_client.hpp"
+#include "build_version.h"
+#include "response_deadline.hpp"
+#include "time_sync.hpp"
+#include "upload_auth.hpp"
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <WiFiUdp.h>
+#include <esp_random.h>
+#include <mbedtls/md.h>
+#include <mbedtls/sha256.h>
+#include <sys/time.h>
+#include <time.h>
+#include <strings.h>
+
+namespace upload_client {
+namespace {
+using device_config::Config;
+bool synced = false;
+
+bool setClock(int64_t epoch) {
+    timeval tv = {};
+    tv.tv_sec = static_cast<time_t>(epoch);
+    return time_sync::dateAcceptable(epoch, BUILD_EPOCH_SECONDS)
+        && static_cast<int64_t>(tv.tv_sec) == epoch && settimeofday(&tv, nullptr) == 0;
+}
+
+bool provisionalClock(const Config &config) {
+    const char *host = config.ntp_host.isEmpty() ? "pool.ntp.org" : config.ntp_host.c_str();
+    IPAddress address;
+    WiFiUDP udp;
+    if (!WiFi.hostByName(host, address) || !udp.begin(0)) return false;
+    uint8_t packet[48] = {0x23};
+    if (!udp.beginPacket(address, 123) || udp.write(packet, sizeof(packet)) != sizeof(packet)
+        || !udp.endPacket()) return false;
+    const uint32_t start = millis();
+    while (millis() - start < 3000) {
+        int size = udp.parsePacket();
+        if (size > 0) {
+            int64_t epoch;
+            return udp.remoteIP() == address && udp.remotePort() == 123
+                && udp.read(packet, sizeof(packet)) == sizeof(packet)
+                && time_sync::parseNtpResponse(packet, sizeof(packet), epoch)
+                && setClock(epoch);
+        }
+        delay(10);
+    }
+    return false;
+}
+
+bool addSignature(std::string &request, const Config &config, const std::string &body) {
+    using namespace upload_auth;
+    uint8_t nonceBytes[16], digest[32], signature[32];
+    esp_fill_random(nonceBytes, sizeof(nonceBytes));
+    const auto nonce = hexLower(nonceBytes, sizeof(nonceBytes));
+    const auto stamp = std::to_string(time(nullptr));
+    if (mbedtls_sha256_ret(reinterpret_cast<const uint8_t *>(body.data()), body.size(),
+                           digest, 0) != 0) return false;
+    const auto message = canonical(config.name.c_str(), stamp, nonce, body.size(),
+                                   hexLower(digest, sizeof(digest)));
+    const auto *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!md || mbedtls_md_hmac(md, config.hmac_key, sizeof(config.hmac_key),
+            reinterpret_cast<const uint8_t *>(message.data()), message.size(), signature) != 0)
+        return false;
+    auto header = [&](const char *key, const std::string &value) {
+        request += key;
+        request += ": " + value + "\r\n";
+    };
+    header(deviceHeader, config.name.c_str());
+    header(timestampHeader, stamp);
+    header(nonceHeader, nonce);
+    header(signatureHeader, "v1=" + hexLower(signature, sizeof(signature)));
+    header("Content-Type", "application/json");
+    header("Content-Length", std::to_string(body.size()));
+    return true;
+}
+
+struct Response {
+    int status = 0;
+    bool connectFailed = false;
+    std::string date;
+
+    bool applyDate() const {
+        int64_t epoch;
+        return date.size() == 29 && time_sync::parseImfFixdate(date.c_str(), epoch)
+            && setClock(epoch);
+    }
+};
+
+// ステータスと Date だけを使い、ヘッダー完読後は接続ごと閉じる。
+Response readHeaders(WiFiClientSecure &client, uint32_t start) {
+    Response response;
+    uint32_t last = millis();
+    std::string line;
+    bool seenDate = false;
+    for (size_t count = 0; count < 8192 && !expired(millis(), start, last);) {
+        int c = client.available() > 0 ? client.read() : -1;
+        if (c < 0) {
+            if (!client.connected()) break;
+            delay(1);
+            continue;
+        }
+        ++count;
+        last = millis();
+        if (c != '\n') {
+            if (!c) return {};
+            line += static_cast<char>(c);
+            continue;
+        }
+        if (line.empty() || line.back() != '\r') return {};
+        line.pop_back();
+        if (!response.status) {
+            if (line.size() < 12 || (line.compare(0, 9, "HTTP/1.1 ") != 0 &&
+                                    line.compare(0, 9, "HTTP/1.0 ") != 0)
+                || line.find_first_not_of("0123456789", 9) < 12
+                || (line.size() > 12 && line[12] != ' ')) return {};
+            response.status = atoi(line.substr(9, 3).c_str());
+            if (response.status < 100) return {};
+        } else if (line.empty()) {
+            return response;
+        } else if (strncasecmp(line.c_str(), "Date:", 5) == 0) {
+            auto first = line.find_first_not_of(" \t", 5);
+            if (seenDate || first == std::string::npos) response.date.clear();
+            else response.date = line.substr(first, line.find_last_not_of(" \t") - first + 1);
+            seenDate = true;
+        }
+        line.clear();
+    }
+    return {};
+}
+
+// body が空なら署名なし timeset。POST ごとに署名時刻と nonce を作り直す。
+Response requestHttp(const Config &config, const std::string &body) {
+    WiFiClientSecure client;
+    const uint32_t start = millis();
+    client.setCACert(config.server_ca_pem.c_str());
+    client.setHandshakeTimeout(4);
+    client.setTimeout(3);
+    if (!client.connect(config.server_host.c_str(), config.server_port, 3000)) {
+        Response failure;
+        failure.connectFailed = true;
+        return failure;
+    }
+    std::string request = body.empty() ? "GET " : "POST ";
+    request += config.server_path.c_str();
+    if (body.empty()) request += "?mode=timeset";
+    request += " HTTP/1.1\r\nHost: ";
+    request += config.server_host.c_str();
+    if (config.server_port != 443) request += ":" + std::to_string(config.server_port);
+    request += "\r\nConnection: close\r\n";
+    if (!body.empty() && !addSignature(request, config, body)) return {};
+    request += "\r\n" + body;
+    uint32_t last = millis();
+    for (size_t pos = 0; pos < request.size();) {
+        if (expired(millis(), start, last) || !client.connected()) return {};
+        size_t n = client.write(reinterpret_cast<const uint8_t *>(request.data() + pos),
+                                request.size() - pos);
+        if (n > request.size() - pos) return {};
+        if (!n) {
+            delay(1);
+            continue;
+        }
+        pos += n;
+        last = millis();
+    }
+    return readHeaders(client, start);
+}
+
+bool timeset(const Config &config, bool allowNtp) {
+    synced = false;
+    auto result = requestHttp(config, "");
+    if (result.connectFailed && allowNtp && config.ntp_enabled && provisionalClock(config))
+        result = requestHttp(config, "");
+    synced = result.status == 401 && result.applyDate();
+    return synced;
+}
+}
+
+bool send(const Config &config, readings::Sample (*latest)()) {
+    if (!synced) {
+        if (time(nullptr) < BUILD_EPOCH_SECONDS && !setClock(BUILD_EPOCH_SECONDS)) return false;
+        if (!timeset(config, true)) return false;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto sample = latest();
+        const auto body = sample.json(time(nullptr));
+        const auto result = requestHttp(config, body);
+        bool applied = result.applyDate();
+        if (applied) synced = true;
+        using time_sync::RetryDecision;
+        switch (time_sync::decideRetry(result.status, attempt, applied)) {
+        case RetryDecision::NoRetry:
+            return result.status == 200;
+        case RetryDecision::StopAndUnsync:
+            synced = false;
+            return false;
+        case RetryDecision::RetryAfterTimeset:
+            if (!timeset(config, false)) return false;
+            break;
+        case RetryDecision::RetryAfterDate:
+            break;
+        }
+    }
+    return false;
+}
+}

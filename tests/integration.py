@@ -1,0 +1,292 @@
+"""HTTP と実 DB の両側から契約を検証する。"""
+import base64
+import email.utils
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import time
+import unittest
+
+COMPOSE = ["docker", "compose", "-f", "compose.yaml"]
+DEVICE = "example-device"
+KEY = bytes.fromhex(os.environ["TEST_KEY"])
+VIEWER = "Basic " + base64.b64encode(("viewer:" + os.environ["TEST_VIEWER"]).encode()).decode()
+CODES = {400: "invalid_request", 401: "authentication_failed", 409: "reading_conflict",
+         413: "payload_too_large", 415: "unsupported_media_type", 500: "internal_error"}
+
+
+def sql(statement):
+    command = COMPOSE + ["exec", "-T", "db", "sh", "-ec",
+                         'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -N -B -utester example']
+    output = subprocess.check_output(command, input="SET time_zone='+00:00';\n" + statement, text=True)
+    return [line.split("\t") for line in output.splitlines()]
+
+
+def sample():
+    return dict(measured_at=int(time.time()) - 5, sht3x_temp_c100=-155, sht3x_humidity_rh100=5530,
+                scd40_temp_c100=2050, scd40_humidity_rh100=5000, scd40_co2_ppm=570,
+                qmp6988_temp_c100=1925, qmp6988_pressure_pa=100800, sgp30_tvoc_ppb=88,
+                sgp30_eco2_ppm=467, sgp30_raw_h2=65432, sgp30_raw_ethanol=54321, error_flags=0)
+
+
+def sign(body, device=DEVICE, key=KEY, timestamp=None, nonce=None):
+    stamp = str(int(time.time()) if timestamp is None else timestamp)
+    nonce = nonce or secrets.token_hex(16)
+    digest = hashlib.sha256(body).hexdigest()
+    message = f"environment-readings-v1\nPOST\nreadings\n{device}\n{stamp}\n{nonce}\n{len(body)}\n{digest}\n"
+    signature = hmac.digest(key, message.encode("ascii"), "sha256").hex()
+    return {"Content-Type": "application/json", "X-Device-Id": device,
+            "X-Request-Timestamp": stamp, "X-Request-Nonce": nonce, "X-Request-Signature": "v1=" + signature}
+
+
+class Integration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sql(Path("../server/schema.sql").read_text(encoding="utf-8"))
+
+    def setUp(self):
+        sql("DELETE FROM readings; DELETE FROM devices;")
+        self.row = sample()
+
+    def request(self, path, expected, body=None, headers=None):
+        conn = http.client.HTTPConnection(os.environ["TEST_ADDRESS"], timeout=15)
+        try:
+            conn.request("GET" if body is None else "POST", path, body, headers or {})
+            response = conn.getresponse()
+            payload = response.read()
+            self.assertEqual(response.status, expected, (path, payload[:240]))
+            date = response.getheader("Date")
+            dt = email.utils.parsedate_to_datetime(date)
+            self.assertEqual(date, email.utils.format_datetime(dt, usegmt=True))
+            self.assertLess(abs(time.time() - dt.timestamp()), 60)
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            if expected == 200 and path == "/index.php":
+                return payload.decode()
+            self.assertEqual(response.getheader("Content-Type"), "application/json")
+            value = json.loads(payload)
+            if expected != 200:
+                self.assertEqual(set(value), {"error"})
+                self.assertEqual(set(value["error"]), {"code", "message"})
+                self.assertEqual(value["error"]["code"], CODES[expected])
+                self.assertNotRegex(value["error"]["message"], r"SQL|/|Exception|PDO")
+            elif body is not None:
+                self.assertEqual(value, {"ok": True})
+            return value
+        finally:
+            conn.close()
+
+    def post(self, expected=200, row=None, **options):
+        body = json.dumps(self.row if row is None else row).encode()
+        return self.request("/readings.php", expected, body, sign(body, **options))
+
+    def data(self, query="", expected=200):
+        return self.request("/data.php" + query, expected, headers={"Authorization": VIEWER})
+
+    def test_timeset(self):
+        """完全一致の時刻合わせだけが401で状態不変"""
+        self.request("/readings.php?mode=timeset", 401)
+        for query in ("", "?mode=timeset&x=1", "?mode=%74imeset", "?mode=timeset&mode=timeset"):
+            self.request("/readings.php" + query, 400)
+        self.assertEqual(sql("SELECT * FROM devices"), [])
+
+    def test_storage(self):
+        """全保存値、UTC、raw列なし、主キー以外の索引なし"""
+        self.post()
+        columns = [r[0] for r in sql("SHOW COLUMNS FROM readings")]
+        expected = {k: v for k, v in self.row.items() if "_raw_" not in k}
+        self.assertCountEqual(columns, ["device_id", *expected])
+        self.assertEqual([r[4] for r in sql("SHOW INDEX FROM readings")], ["device_id", "measured_at"])
+        expected["device_id"] = 1
+        names = ["UNIX_TIMESTAMP(measured_at)" if c == "measured_at" else c for c in expected]
+        self.assertEqual(sql("SELECT " + ",".join(names) + " FROM readings"), [list(map(str, expected.values()))])
+        self.assertEqual(sql("SELECT device_id,name FROM devices"), [["1", DEVICE]])
+
+    def test_idempotency(self):
+        """同じ署名の再生・再署名・rawのみの変更は1行、保存値の相違は409"""
+        body = json.dumps(self.row, indent=2).encode() + b"\n"
+        headers = sign(body)
+        for _ in range(2):
+            self.request("/readings.php", 200, body, headers)
+        sql("UPDATE devices SET last_received_at=NULL")
+        self.post(row=dict(self.row, sgp30_raw_h2=123))
+        self.assertIsNotNone(self.data()["last_received_at"])
+        sql("UPDATE devices SET last_received_at=NULL")
+        self.post(409, dict(self.row, scd40_co2_ppm=999))
+        self.assertEqual(sql("SELECT scd40_co2_ppm FROM readings"), [["570"]])
+        self.assertEqual(sql("SELECT last_received_at FROM devices"), [["NULL"]])
+
+    def test_authentication(self):
+        """認証失敗の応答は未登録・無効・鍵不備・不正署名・時刻超過で共通"""
+        error = self.post(401, key=secrets.token_bytes(32))
+        for name in ("unknown", "disabled", "invalid", "empty", "too-many", ".invalid", "a" * 65):
+            with self.subTest(device=name):
+                self.assertEqual(self.post(401, device=name), error)
+        for delta in (-320, 320):
+            self.assertEqual(self.post(401, timestamp=int(time.time()) + delta), error)
+        body = json.dumps(self.row).encode()
+        self.assertEqual(self.request("/readings.php", 401, body + b" ", sign(body)), error)
+        for name in sign(body):
+            if name.startswith("X-"):
+                headers = sign(body)
+                del headers[name]
+                self.assertEqual(self.request("/readings.php", 401, body, headers), error)
+        self.assertEqual(self.post(401, nonce="A" * 32), error)
+        self.assertEqual(sql("SELECT * FROM devices"), [])
+
+    def test_rotation(self):
+        """2本目の鍵でも同じ端末として受理"""
+        self.post(key=bytes.fromhex(os.environ["NEXT_KEY"]))
+        self.post()
+        self.assertEqual(sql("SELECT COUNT(*) FROM readings"), [["1"]])
+
+    def test_invalid_values(self):
+        """整数型、上下限、測定時刻と予約ビット"""
+        for name, cases in {
+            "measured_at": [None, int(time.time()) - 620, int(time.time()) + 620],
+            "sht3x_temp_c100": ["20", 20.0, True, -4001, 8501],
+            "scd40_humidity_rh100": [-1, 10001], "scd40_co2_ppm": [-1, 40001],
+            "qmp6988_pressure_pa": [29999, 110001], "sgp30_tvoc_ppb": [-1, 60001],
+            "sgp30_eco2_ppm": [-1, 60001], "sgp30_raw_h2": [65536, 1.0],
+            "sgp30_raw_ethanol": [-1, False], "error_flags": [None, -1, 32, 64, 128, 256, False],
+        }.items():
+            for value in cases:
+                with self.subTest(field=name, value=value):
+                    self.post(400, {**self.row, name: value})
+
+    def test_boundaries(self):
+        """値の上下限を含み、署名と測定の許容時刻は別"""
+        self.post(row=dict(self.row, measured_at=int(time.time()) - 580, sht3x_temp_c100=-4000,
+                           sht3x_humidity_rh100=0, scd40_temp_c100=8500, scd40_humidity_rh100=10000,
+                           scd40_co2_ppm=40000, qmp6988_pressure_pa=110000, sgp30_tvoc_ppb=60000,
+                           sgp30_eco2_ppm=60000, sgp30_raw_h2=65535, sgp30_raw_ethanol=0),
+                  timestamp=int(time.time()) + 290)
+
+    def test_structure(self):
+        """全項目必須、未知・重複・配列・不正JSON・サイズ超過・別形式を拒否"""
+        for name in self.row:
+            with self.subTest(missing=name):
+                self.post(400, {k: v for k, v in self.row.items() if k != name})
+        self.post(400, dict(self.row, extra=0))
+        self.post(400, [self.row])
+        body = json.dumps(self.row).encode()
+        for bad in (b"{", b"null", b'{"error_flags":0,' + body[1:]):
+            self.request("/readings.php", 400, bad, sign(bad))
+        self.request("/readings.php", 415, body, {**sign(body), "Content-Type": "text/plain"})
+        for size, status in [(4097, 413), (4096, 200)]:
+            padded = body.ljust(size)
+            self.request("/readings.php", status, padded, sign(padded))
+
+    def test_flags(self):
+        """失敗ビットとNULLの双方向検査、raw片方の失敗を許容"""
+        for flags in (1, 2, 4, 8, 16):
+            self.post(400, dict(self.row, error_flags=flags))
+        for key in self.row:
+            self.post(400, {**self.row, key: None})
+        self.post(400, dict(self.row, sht3x_temp_c100=None, error_flags=1))
+        self.post(row=dict(self.row, sgp30_raw_ethanol=None, error_flags=16))
+        self.post(409, dict(self.row, sgp30_raw_ethanol=1, error_flags=0))
+        self.assertEqual(sql("SELECT error_flags,sgp30_tvoc_ppb FROM readings"), [["16", "88"]])
+
+    def test_null_storage(self):
+        """全センサー失敗で値はNULLのまま保存"""
+        row = dict.fromkeys(self.row)
+        row.update(error_flags=31, measured_at=self.row["measured_at"])
+        self.post(row=row)
+        self.post(row=row)
+        self.assertEqual(self.data()["latest"], {k: v for k, v in row.items() if "_raw_" not in k})
+
+    def test_mapping_conflict(self):
+        """端末名またはIDが既存行と食い違えば500、書き込みなし"""
+        for id_, name in [(1, "other"), (8, DEVICE)]:
+            sql(f"DELETE FROM devices; INSERT INTO devices VALUES ({id_},'{name}',NULL)")
+            self.post(500)
+            self.assertEqual(sql("SELECT * FROM devices"), [[str(id_), name, "NULL"]])
+            self.assertEqual(sql("SELECT * FROM readings"), [])
+
+    def test_unverified_authorization(self):
+        """Authorization で PHP_AUTH_USER が設定されても REMOTE_USER なしでは拒否"""
+        basic = "Basic " + base64.b64encode(b"unverified:example").decode()
+        for path in ("/index.php", "/data.php"):
+            self.request(path, 401, headers={"Authorization": basic})
+
+    def test_zero_device_id(self):
+        """端末番号0の設定を拒否する"""
+        result = subprocess.check_output(COMPOSE + [
+            "exec", "-T", "-e", "TEST_ZERO_ID=1", "-e", "REQUEST_METHOD=POST",
+            "web", "php", "server/public/readings.php"])
+        self.assertEqual(json.loads(result)["error"]["code"], CODES[500])
+
+    def test_viewer(self):
+        """未認証の閲覧拒否、空の画面、期間・端末の検証"""
+        for path in ("/index.php", "/data.php"):
+            self.request(path, 401, headers={"X-Remote-User": "viewer"})
+            self.request(path, 401, headers={"Authorization": "Basic " + base64.b64encode(b"viewer:invalid").decode()})
+        html = self.request("/index.php", 200, headers={"Authorization": VIEWER})
+        self.assertEqual(html.count("<canvas"), 4)
+        self.assertIsNone(self.data()["latest"])
+        for query in ("?period=1d", "?period[]=7d", "?period=", "?device=unknown", "?device[]=a"):
+            self.data(query, 400)
+
+    def test_latest(self):
+        """現在値は測定時刻順、最終受信はサーバー時計、既定端末は最小ID"""
+        before = int(time.time())
+        self.post()
+        self.post(row=dict(self.row, measured_at=self.row["measured_at"] - 10, sht3x_temp_c100=350))
+        sql("INSERT INTO devices VALUES (9,'another',NULL)")
+        result = self.data()
+        self.assertEqual(result["device"], DEVICE)
+        self.assertEqual(result["timezone"], "UTC")
+        self.assertTrue(before - 1 <= result["last_received_at"] <= time.time() + 1)
+        self.assertEqual(result["latest"], {k: v for k, v in self.row.items() if "_raw_" not in k})
+        self.assertNotIn("raw", json.dumps(result))
+        self.assertIsNone(self.data("?device=another")["latest"])
+
+    def check_period(self, period, step, days, age):
+        base = (int(time.time()) - age * 3600) // step * step
+        # 同一区間の有効2行、欠測1行。次は全欠測、1区間空けて再開。
+        values = []
+        for offset, temp in [(0, 100), (10, 301), (20, None), (step, None),
+                             (3 * step, 500), (-(days * 86400), 900)]:
+            pair = "NULL,NULL,31" if temp is None else f"{temp},5000,30"
+            values.append(f"(1,FROM_UNIXTIME({base + offset}),{pair})")
+        sql("INSERT INTO devices VALUES (1,'example-device',NULL);"
+            "INSERT INTO readings (device_id,measured_at,sht3x_temp_c100,sht3x_humidity_rh100,error_flags)"
+            " VALUES " + ",".join(values))
+        result = self.data("?period=" + period)
+        self.assertEqual(result["step"], step)
+        self.assertEqual(result["end"] - result["start"] + 1, days * 86400)
+        points = result["points"]
+        self.assertLessEqual(len(points), days * 86400 // step + 1)
+        self.assertEqual([p["bucket"] for p in points], [base, base + step, base + 3 * step])
+        self.assertEqual([p["sht3x_temp_c100"] for p in points], [200.5, None, 500])
+        self.assertTrue(all(p["scd40_co2_ppm"] is None for p in points))
+
+    def test_day(self):
+        """24時間は1分平均、欠測を除外"""
+        self.check_period("24h", 60, 1, 12)
+
+    def test_week(self):
+        """7日は10分平均、欠測を除外"""
+        self.check_period("7d", 600, 7, 72)
+
+    def test_month(self):
+        """30日は1時間平均、欠測を除外"""
+        self.check_period("30d", 3600, 30, 480)
+
+    def test_transport_and_config(self):
+        """未設定は500、既定では転送ヘッダーを付けても平文を拒否"""
+        for path, status in [("/app/missing.php", 500), ("/app/server/config.example.php", 500),
+                             ("/app/tests/tls.php", 400)]:
+            response = subprocess.check_output(COMPOSE + [
+                "exec", "-T", "-e", "ENV_LOGGER_CONFIG=" + path, "-e", "REQUEST_METHOD=POST",
+                "-e", "HTTP_X_FORWARDED_PROTO=https", "web", "php", "server/public/readings.php"])
+            self.assertEqual(json.loads(response)["error"]["code"], CODES[status])
+
+
+if __name__ == "__main__":
+    unittest.main()

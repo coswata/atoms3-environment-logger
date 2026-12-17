@@ -1,0 +1,16 @@
+# 合成例。リポジトリ外に複製し、値を置き換えること。
+name=example-device
+ota_host=example-device
+ota_pass=<OTA専用の長い乱数>
+wifi1_ssid=example-ssid
+wifi1_pass=<Wi-Fiパスワード>
+# wifi2_ssid=example-ssid-2
+# wifi2_pass=<第2回線のパスワード>
+# wifi3_ssid=example-ssid-3
+# wifi3_pass=<第3回線のパスワード>
+srv_host=example.com
+srv_port=443
+srv_path=/env/readings.php
+srv_ca_file=ca.pem
+hmac_key=<端末専用の32バイト乱数を小文字16進64文字で指定>
+# ntp_host=off
