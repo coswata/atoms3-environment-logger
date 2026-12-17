@@ -33,13 +33,22 @@ server/
 ## 通信制限と認証
 
 - Web サーバーで平文接続を拒否し、TLS 接続時に限り CGI 変数 `HTTPS` を `on` または `1` にする。TLS 終端が別の場合も信頼できる Web サーバー側で設定する。PHP は転送ヘッダーを参照しない。`allow_http_for_tests` は既定 false。隔離したローカル統合試験専用で、**本番で true にすることは禁止**。
-- 閲覧ディレクトリ全体を Basic 認証下に置き、正確に `/env/readings.php` だけを例外にする。Web サーバーでパスワードを照合し、成功した利用者を `REMOTE_USER` として PHP へ渡す。未設定・空なら閲覧 PHP は401で停止する。未検証の Authorization からも作られ得る `PHP_AUTH_USER` は認証に使わない。利用者を示す任意の HTTP ヘッダーを転送しない。
+- 閲覧ディレクトリ全体を Basic 認証下に置き、公開ディレクトリ直下の `readings.php` だけを例外にする。Web サーバーでパスワードを照合し、成功した利用者を `REMOTE_USER` として PHP へ渡す。未設定・空なら閲覧 PHP は401で停止する。未検証の Authorization からも作られ得る `PHP_AUTH_USER` は認証に使わない。利用者を示す任意の HTTP ヘッダーを転送しない。
 - ディレクトリ一覧を無効にし、`index.php` を既定にする。`display_errors=Off` を PHP 設定で指定する。Web サーバー、PHP の `post_max_size` は4096バイトの本文を通せるようにする。手前で拒否する場合も POST のエラー JSON と GMT の Date を維持し、応答の置換やキャッシュを避ける。重複した署名ヘッダーは手前で拒否する。
 - `detail_log` は既定 false。true のとき成功した端末の数値 ID と測定時刻だけを PHP のエラーログへ出す。Web サーバーなどでも本文、署名、Authorization、鍵を記録しない。ログ・DB の容量とバックアップは設置者が管理する。自動削除はない。10秒間隔では1台あたり1日8,640行になる。
 
+### 共有サーバーでの例
+
+Apache 2.4 では、公開領域外に `htpasswd` 等で閲覧用の `.htpasswd` を作る。[.htaccess.example](../server/public/.htaccess.example) を公開ディレクトリ直下の `.htaccess` に複製し、`AuthUserFile` にその絶対パスを指定する。例は HTTPS と一覧禁止を別途設定した上で使う。例のファイル自体は公開不要。
+
+- Basic 認証とファイル認証が使え、`.htaccess` の認証設定が許可されていること（`AllowOverride AuthConfig` など）を確認する。親ディレクトリや管理画面の認証設定と重なる場合は適用範囲を確認する。
+- ディレクトリ全体に `Require valid-user` を適用し、`<Files "readings.php">` 内だけ `Require all granted` で Basic 認証を免除する。照合対象はファイル名だけなので、`GET /env/readings.php?mode=timeset` と署名付き `POST /env/readings.php` はどちらも PHP に届く。時刻合わせの判定と署名の検証は PHP が行う。**同名ファイルも例外になるため、サブディレクトリに別の `readings.php` を置かない。**
+- LiteSpeed ではプランや構成によって利用できる設定が異なる。`<Files>` 内の `Require all granted` で Basic 認証を免除できるか提供元に確認する。適用できない場合は管理画面か提供元で同じ保護範囲を設定し、静的ファイルも含めて確認できるまで公開しない。
+- CGI・PHP-FPM では Web サーバーの認証成功後に限り `REMOTE_USER` が PHP に渡るか確認する。実サーバーでの受け渡しは未確認。空のままなら画面は401で閉じる。提供元に認証結果の引き渡しを確認し、`CGIPassAuth` 等による Authorization の転送や `PHP_AUTH_USER` で代用しない。
+
 ### 公開時の確認
 
-- 未認証と誤ったパスワードの両方で画面、静的ファイル、data.php が拒否され、正しい Basic 認証で画面が開くこと。
+- 未認証と誤ったパスワードの両方で`index.php`、`data.php`、`dashboard.js`、`style.css` が拒否され、正しい Basic 認証で4つとも取得できること。
 - 認証なしの `GET /env/readings.php?mode=timeset` が401で、Basic 認証要求が付かず、Date と no-store を返すこと。POST の署名エラーも同じ401 JSON になること。
 - 設定ファイル・ソース・パスワードファイルが URL から読めず、平文アクセスが拒否されること。
 

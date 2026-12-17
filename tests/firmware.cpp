@@ -63,6 +63,45 @@ int main() {
     int64_t epoch;
     assert(parseImfFixdate("Sun, 06 Nov 1994 08:49:37 GMT", epoch) && epoch == 784111777);
     assert(!dateAcceptable(epoch, epoch + 1));
+    assert(dateAcceptable(epoch, epoch));
+    assert(dateAcceptable(epoch + 7305LL * 86400, epoch));
+    assert(!dateAcceptable(epoch + 7305LL * 86400 + 1, epoch));
+    uint8_t ntp[48] = {4, 1};
+    ntp[43] = 1; // 2036年の折り返し直後
+    int64_t provisional;
+    assert(parseNtpResponse(ntp, sizeof(ntp), provisional));
+    assert(!dateAcceptable(provisional, epoch));
+
+    Dates dates;
+    assert(!dates.valid());
+    dates.add("Sun, 06 Nov 1994 08:49:37 GMT", epoch);
+    dates.add("Sun, 06 Nov 1994 08:49:37 GMT", epoch);
+    assert(dates.valid() && dates.latest == epoch);
+    dates.add("Sun, 06 Nov 1994 08:49:47 GMT", epoch);
+    dates.add("Sun, 06 Nov 1994 08:49:46 GMT", epoch);
+    assert(dates.valid() && dates.latest == epoch + 10);
+    dates.add("Sun, 06 Nov 1994 08:49:48 GMT", epoch);
+    assert(!dates.valid());
+    for (const char *bad : {"", "invalid", "Sun, 06 Nov 1994 08:49:36 GMT"}) {
+        Dates mixed;
+        mixed.add(bad, epoch);
+        mixed.add("Sun, 06 Nov 1994 08:49:37 GMT", epoch);
+        assert(!mixed.valid());
+    }
+
+    ConnectFailures failures;
+    assert(!failures.needsSync(true) && !failures.needsSync(true));
+    assert(!failures.needsSync(false));
+    assert(!failures.needsSync(true) && !failures.needsSync(true));
+    assert(failures.needsSync(true) && !failures.needsSync(true));
+    assert(nextClock(Clock::Current, true, true) == Clock::Ntp);
+    assert(nextClock(Clock::Build, true, true) == Clock::Ntp);
+    assert(nextClock(Clock::Ntp, true, true) == Clock::Current);
+    for (Clock tried : {Clock::Current, Clock::Build, Clock::Ntp}) {
+        assert(nextClock(tried, true, false) == Clock::Current);
+        assert(nextClock(tried, false, true) == Clock::Current);
+        assert(nextClock(tried, false, false) == Clock::Current);
+    }
     assert(!parseImfFixdate("Mon, 06 Nov 1994 08:49:37 GMT", epoch));
     assert(decideRetry(401, 0, true) == RetryDecision::RetryAfterDate);
     assert(decideRetry(401, 0, false) == RetryDecision::RetryAfterTimeset);

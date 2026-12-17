@@ -1,0 +1,11 @@
+# Apache 2.4。公開領域外の絶対パスに置き換える。
+AuthType Basic
+AuthName "Environment"
+AuthBasicProvider file
+AuthUserFile "/PATH/OUTSIDE/PUBLIC/.htpasswd"
+Require valid-user
+
+# 端末の受信と時刻合わせ用。サブディレクトリに同名のファイルを置かない。
+<Files "readings.php">
+    Require all granted
+</Files>

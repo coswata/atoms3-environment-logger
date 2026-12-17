@@ -40,7 +40,7 @@ Wi-Fi は登録順に1組あたり約10秒試し、全滅時は30秒後に先頭
 python3 tools/ota_upload.py "$SETTINGS"
 ```
 
-設定を検証し、`OTA_HOST`、`OTA_PASSWORD`、`OTA_PYTHON` を子プロセスに渡して `m5stack-atoms3-ota` を実行する。ラッパーは標準の `~/.platformio/packages/` にある espota を同一プロセス内で起動し、出力を破棄する。失敗時は終了コード、端末のシリアル、接続先 LAN を確認する。OTA はファームウェアだけを更新する。パスワードや CA の変更は USB で再投入する。
+設定を検証し、親から継承した `OTA_PASSWORD` と `OTA_HOST` も除いて通常の `m5stack-atoms3` をビルドする。通常の `upload` ターゲットは再ビルドを伴い得るため使わない。ビルド成功後の `firmware.bin` を転送する `scripts/espota_upload.py` だけに環境変数 `OTA_HOST` と `OTA_PASSWORD` を渡す。このラッパーは標準の `~/.platformio/packages/` にある espota を同一プロセス内で起動し、出力を破棄する。失敗時は終了コード、端末のシリアル、接続先 LAN を確認する。OTA はファームウェアだけを更新する。パスワードや CA の変更は USB で再投入する。
 
 ## 復旧
 

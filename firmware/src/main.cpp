@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <M5Unified.h>
 #include <WiFi.h>
+#include <cstdio>
+#include <cstring>
 #include <device_config.hpp>
 #include <wifi_manager.hpp>
 #include <ota_manager.hpp>
@@ -36,29 +38,51 @@ void display(bool online) {
     const uint16_t bg = ppm == readings::missing ? 0xbdf7 :
                         ppm >= redPpm ? 0xf986 : ppm >= yellowPpm ? 0xffe0 : 0x47ea;
     auto &lcd = M5.Display;
-    lcd.fillScreen(bg);
-    lcd.setTextColor(0x0000, bg);
-    lcd.setTextSize(1);
-    lcd.setCursor(3, 2);
-    lcd.print(!configured ? "NVS CONFIG ERROR" : online ? "Wi-Fi OK" : "Wi-Fi offline");
-    auto row = [&](int y, const char *label, int value, const char *unit, bool scaled) {
-        lcd.setCursor(3, y);
+    static uint16_t previousBg = 0;
+    static const char *previousStatus = nullptr;
+    static char previous[5][12] = {};
+    const bool full = !previousStatus || previousBg != bg;
+    if (full) {
+        lcd.fillScreen(bg);
+        lcd.setTextColor(0x0000, bg);
+        previousBg = bg;
+    }
+    const char *status = !configured ? "NVS CONFIG ERROR" : online ? "Wi-Fi OK" : "Wi-Fi offline";
+    if (full || strcmp(status, previousStatus) != 0) {
+        if (!full) lcd.fillRect(0, 0, lcd.width(), 16, bg);
         lcd.setTextSize(1);
-        lcd.print(label);
+        lcd.setCursor(3, 2);
+        lcd.print(status);
+        previousStatus = status;
+    }
+    auto row = [&](int i, const char *label, int value, const char *unit, bool scaled) {
+        char text[sizeof(previous[i])];
+        if (value == readings::missing) strcpy(text, "--");
+        else if (scaled) snprintf(text, sizeof(text), "%.1f", value / 100.0);
+        else snprintf(text, sizeof(text), "%d", value);
+        if (!full && strcmp(text, previous[i]) == 0) return;
+        strcpy(previous[i], text);
+
+        const int y = 16 + i * 22;
+        if (full) {
+            lcd.setTextSize(1);
+            lcd.setCursor(3, y);
+            lcd.print(label);
+            lcd.setCursor(106, y + 6);
+            lcd.print(unit);
+        } else {
+            // 桁が減っても残らないよう、単位の手前まで消す。
+            lcd.fillRect(43, y, 106 - 43, 22, bg);
+        }
         lcd.setCursor(43, y);
         lcd.setTextSize(2);
-        if (value == readings::missing) lcd.print("--");
-        else if (scaled) lcd.printf("%.1f", value / 100.0);
-        else lcd.print(value);
-        lcd.setTextSize(1);
-        lcd.setCursor(106, y + 6);
-        lcd.print(unit);
+        lcd.print(text);
     };
-    row(16, "CO2", ppm, "ppm", false);
-    row(38, "eCO2", s.iaq.second, "ppm", false);
-    row(60, "TVOC", s.iaq.first, "ppb", false);
-    row(82, "TEMP", s.sht.first, "C", true);
-    row(104, "RH", s.sht.second, "%", true);
+    row(0, "CO2", ppm, "ppm", false);
+    row(1, "eCO2", s.iaq.second, "ppm", false);
+    row(2, "TVOC", s.iaq.first, "ppb", false);
+    row(3, "TEMP", s.sht.first, "C", true);
+    row(4, "RH", s.sht.second, "%", true);
 }
 }
 

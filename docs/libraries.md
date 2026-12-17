@@ -10,8 +10,17 @@
 | m5stack/M5GFX | 0.3.1 | M5Unified の library.json の下限 |
 | m5stack/M5UnitUnified | 0.6.3 | M5Unit-ENV の library.json の下限 |
 | boschsensortec/BME68x Sensor library | 1.3.40408 | 同じく下限。パッケージの依存で、端末は BME68x を使わない |
+| adafruit/Adafruit BusIO | 1.17.4 | Adafruit SGP30 Sensor の推移依存 |
+| m5stack/M5HAL | 0.1.4 | M5UnitUnified の推移依存 |
+| m5stack/M5Utility | 0.3.2 | M5HAL の推移依存 |
 
-Adafruit BusIO、M5Utility、M5HAL は参照できた依存宣言に版の指定がなく、個別固定していない。下限での組み合わせはビルド未確認。CI の `pio pkg list -e m5stack-atoms3` で実際のコア・推移依存を確認する。HTTPS は Arduino コアの WiFiClientSecure で直接送受信し、SHA-256 と HMAC は mbedTLS を使う。ArduinoHttpClient は使わない。閲覧グラフは同梱の JavaScript と Canvas で描き、外部ライブラリや CDN に依存しない。
+上記の末尾3本は実際の解決版を固定した。CI では `pio pkg list -e m5stack-atoms3` の出力を [照合スクリプト](../tools/check_pio_deps.py) に渡し、この3本の欠落や固定版以外の混在で失敗させる。M5UnitUnified は直接依存の 0.6.3 と推移依存の 0.6.5 が両方表示されたため照合対象外。
+
+HTTPS は Arduino コアの WiFiClientSecure で直接送受信し、SHA-256 と HMAC は mbedTLS を使う。ArduinoHttpClient は使わない。閲覧グラフは同梱の JavaScript と Canvas で描き、外部ライブラリや CDN に依存しない。
+
+## CI の版更新
+
+Actions は公式リポジトリでタグの参照先コミットを確認し、[CI](../.github/workflows/ci.yml) の SHA とタグコメントを更新する。Docker は `docker buildx imagetools inspect php:8.3-cli` と `docker buildx imagetools inspect mysql:8.4` で各タグの最上位のインデックスの Digest を確認し、[Dockerfile](../tests/Dockerfile) と [compose.yaml](../tests/compose.yaml) の `タグ@sha256:…` を更新する。タグ変更時は秘密情報走査の対象行の形式も見直す。更新後にビルドと統合テストを行う。
 
 ## 共通部分
 

@@ -8,7 +8,7 @@ jobs:
   checks:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: 秘密情報の走査
         run: python3 tools/scan_secrets.py
       - name: Python 構文とホストテスト
@@ -21,13 +21,14 @@ jobs:
   firmware:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: python -m pip install platformio==6.2.0
-      - name: AtomS3 ビルドと依存版の記録
+      - name: AtomS3 ビルドと依存版の照合
         working-directory: firmware
+        shell: bash
         run: |
           pio run -e m5stack-atoms3
-          pio pkg list -e m5stack-atoms3
+          pio pkg list -e m5stack-atoms3 | python ../tools/check_pio_deps.py

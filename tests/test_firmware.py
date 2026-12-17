@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FW = ROOT / "firmware"
 sys.path.insert(0, str(FW / "tools"))
 import device_settings
+import ota_upload
 import provision_nvs
 
 
@@ -97,6 +98,38 @@ class Settings(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load()
 
+    def test_ota_build(self):
+        self.load()
+        home = self.path.parent
+        image = home / ".pio/build/m5stack-atoms3/firmware.bin"
+        image.parent.mkdir(parents=True)
+        password = self.settings["ota_pass"]
+        calls = []
+
+        def run(args, *, cwd, env):
+            self.assertFalse(any(password in arg for arg in args))
+            calls.append(args)
+            if len(calls) == 1:
+                self.assertTrue("OTA_PASSWORD" not in env and "OTA_HOST" not in env)
+                self.assertEqual(args[1:], ["-m", "platformio", "run", "-e", "m5stack-atoms3"])
+                return subprocess.CompletedProcess(args, build_code)
+            self.assertEqual(args[1:], ["scripts/espota_upload.py", str(image)])
+            self.assertTrue(env.get("OTA_PASSWORD") == password)
+            self.assertTrue(env.get("OTA_HOST") == self.settings["ota_host"])
+            return subprocess.CompletedProcess(args, 7)
+
+        with patch.object(ota_upload, "PROJECT_ROOT", home), patch.object(subprocess, "run", run), \
+                patch.dict(os.environ, OTA_PASSWORD=secrets.token_hex(16), OTA_HOST="example"):
+            build_code = 0
+            with self.assertRaises(RuntimeError):
+                ota_upload.main([self.path])
+            self.assertEqual(len(calls), 1)
+            image.touch()
+            for build_code in (1, 0):
+                calls.clear()
+                self.assertEqual(ota_upload.main([self.path]), build_code or 7)
+                self.assertEqual(len(calls), 1 if build_code else 2)
+
     def test_ota_log(self):
         # 本物の espota を呼ばず、引数を出力して異常終了する代役で検査する。
         home = self.path.parent
@@ -108,4 +141,4 @@ class Settings(unittest.TestCase):
                                 env=dict(os.environ, HOME=str(home), OTA_HOST="example",
                                          OTA_PASSWORD=password), capture_output=True)
         self.assertEqual(result.returncode, 1)
-        self.assertNotIn(password.encode(), result.stdout + result.stderr)
+        self.assertFalse(password.encode() in result.stdout + result.stderr)

@@ -16,11 +16,15 @@
 namespace upload_client {
 namespace {
 using device_config::Config;
+using time_sync::Clock;
 bool synced = false;
+time_sync::ConnectFailures failures;
+Clock pendingClock = Clock::Current;
 
-bool setClock(int64_t epoch) {
+bool setClock(int64_t epoch, long usec = 0) {
     timeval tv = {};
     tv.tv_sec = static_cast<time_t>(epoch);
+    tv.tv_usec = usec;
     return time_sync::dateAcceptable(epoch, BUILD_EPOCH_SECONDS)
         && static_cast<int64_t>(tv.tv_sec) == epoch && settimeofday(&tv, nullptr) == 0;
 }
@@ -78,12 +82,10 @@ bool addSignature(std::string &request, const Config &config, const std::string 
 struct Response {
     int status = 0;
     bool connectFailed = false;
-    std::string date;
+    time_sync::Dates dates;
 
     bool applyDate() const {
-        int64_t epoch;
-        return date.size() == 29 && time_sync::parseImfFixdate(date.c_str(), epoch)
-            && setClock(epoch);
+        return dates.valid() && setClock(dates.latest);
     }
 };
 
@@ -92,7 +94,6 @@ Response readHeaders(WiFiClientSecure &client, uint32_t start) {
     Response response;
     uint32_t last = millis();
     std::string line;
-    bool seenDate = false;
     for (size_t count = 0; count < 8192 && !expired(millis(), start, last);) {
         int c = client.available() > 0 ? client.read() : -1;
         if (c < 0) {
@@ -120,9 +121,9 @@ Response readHeaders(WiFiClientSecure &client, uint32_t start) {
             return response;
         } else if (strncasecmp(line.c_str(), "Date:", 5) == 0) {
             auto first = line.find_first_not_of(" \t", 5);
-            if (seenDate || first == std::string::npos) response.date.clear();
-            else response.date = line.substr(first, line.find_last_not_of(" \t") - first + 1);
-            seenDate = true;
+            if (first != std::string::npos) line.erase(line.find_last_not_of(" \t") + 1);
+            response.dates.add(first == std::string::npos ? nullptr : line.c_str() + first,
+                               BUILD_EPOCH_SECONDS);
         }
         line.clear();
     }
@@ -166,25 +167,36 @@ Response requestHttp(const Config &config, const std::string &body) {
     return readHeaders(client, start);
 }
 
-bool timeset(const Config &config, bool allowNtp) {
+bool timeset(const Config &config, bool allowFallback) {
     synced = false;
-    auto result = requestHttp(config, "");
-    if (result.connectFailed && allowNtp && config.ntp_enabled && provisionalClock(config))
-        result = requestHttp(config, "");
+    timeval before = {};
+    if (gettimeofday(&before, nullptr) != 0) return false;
+    const uint32_t start = micros();
+    const Clock tried = before.tv_sec < BUILD_EPOCH_SECONDS ? Clock::Build : pendingClock;
+    pendingClock = Clock::Current;
+    if (tried == Clock::Build && !setClock(BUILD_EPOCH_SECONDS)) return false;
+    if (tried == Clock::Ntp && !provisionalClock(config)) return false;
+
+    const auto result = requestHttp(config, "");
     synced = result.status == 401 && result.applyDate();
+    if (!synced && tried != Clock::Current && before.tv_sec >= BUILD_EPOCH_SECONDS) {
+        // 障害中に仮時刻を残さない。繰り返しても秒未満を切り捨てない。
+        const int64_t usec = before.tv_usec + (micros() - start);
+        setClock(before.tv_sec + usec / 1000000, usec % 1000000);
+    }
+    if (allowFallback)
+        pendingClock = time_sync::nextClock(tried, result.connectFailed, config.ntp_enabled);
     return synced;
 }
 }
 
 bool send(const Config &config, readings::Sample (*latest)()) {
-    if (!synced) {
-        if (time(nullptr) < BUILD_EPOCH_SECONDS && !setClock(BUILD_EPOCH_SECONDS)) return false;
-        if (!timeset(config, true)) return false;
-    }
+    if (!synced && !timeset(config, true)) return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
         const auto sample = latest();
         const auto body = sample.json(time(nullptr));
         const auto result = requestHttp(config, body);
+        if (failures.needsSync(result.connectFailed)) synced = false;
         bool applied = result.applyDate();
         if (applied) synced = true;
         using time_sync::RetryDecision;

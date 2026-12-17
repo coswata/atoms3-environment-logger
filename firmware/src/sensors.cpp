@@ -66,6 +66,15 @@ Group readSht() {
     return value;
 }
 
+Group readQmp() {
+    Group value;
+    // 1.7.4 の update は常に true。通信失敗時の 0 Pa は範囲で弾く。
+    if (qmp.update())
+        value.set(millis(), rounded(qmp.cTemp, 100, -4000, 8500),
+                  rounded(qmp.pressure, 1, 30000, 110000));
+    return value;
+}
+
 void measureEnv() {
     if (!shtState.active && shtState.canBegin())
         shtState.begin(sht.begin(&Wire, shtAddress, sda, scl, frequency));
@@ -77,13 +86,11 @@ void measureEnv() {
     if (!qmpState.active && qmpState.canBegin())
         qmpState.begin(qmp.begin(&Wire, qmpAddress, sda, scl, frequency));
     if (qmpState.active) {
-        Group value;
-        // 1.7.4 の update は常に true。通信失敗時の 0 Pa は範囲で弾く。
-        // 温度だけの通信失敗と真の 0℃ は区別できないので、0℃ は再確認する。
-        if (qmp.update() && (qmp.cTemp != 0 ||
-                (qmp.pressure > 0 && qmp.update() && qmp.cTemp == 0))) {
-            value.set(millis(), rounded(qmp.cTemp, 100, -4000, 8500),
-                      rounded(qmp.pressure, 1, 30000, 110000));
+        Group value = readQmp();
+        // 真の 0℃ と温度の通信失敗は区別できない。再読失敗なら最初の組を残す。
+        if (value.valid() && qmp.cTemp == 0) {
+            const Group second = readQmp();
+            if (second.valid()) value = qmp.cTemp == 0 ? second : Group();
         }
         publish(current.qmp, value);
         qmpState.result(value.valid());

@@ -15,12 +15,20 @@ PRIVATE_NAME = re.compile(
     r"(?:config(?:\.local)?\.php|\.env(?:\..*)?|\.htpasswd|device\.conf|device_config\.txt|(?:.*\.)?device-settings\.txt|.*\.bin|"
     r"(?:arduino_)?secrets\.h|.*\.(?:key|pem|p12|pfx))$", re.I)
 
+# テスト用の公式イメージ参照1行だけを許可する。
+IMAGE_LINES = {
+    Path("tests/Dockerfile"): rb"FROM php:8\.3-cli@sha256:[a-f0-9]{64}",
+    Path("tests/compose.yaml"): rb"    image: mysql:8\.4@sha256:[a-f0-9]{64}",
+}
+
 
 def scan(name, lines):
     # 配布用の空の雛形だけはファイル名を許可する。中身は通常どおり検査する。
     if name.name != ".env.example" and PRIVATE_NAME.fullmatch(name.name):
         yield "実設定または鍵のファイル名"
     for number, line in enumerate(lines, 1):
+        if name in IMAGE_LINES and re.fullmatch(IMAGE_LINES[name], line.rstrip(b"\r\n")):
+            continue
         for label, pattern in PATTERNS.items():
             if pattern.search(line):
                 yield f"{number}行目 {label}"

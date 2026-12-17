@@ -90,12 +90,59 @@ namespace time_sync
         return true;
     }
 
-    // Date の受理条件のうち時刻の分（TLS 検証済みであることは呼び出し側）。
-    // サーバー時計が大きく狂った未来時刻は端末単独では区別できないため、
-    // TLS 接続先を時刻源として信じる（docs/api.md）。
+    // Date と NTP 仮時刻に共通の範囲。時計の型で表せるかは設定時に確認する。
+    constexpr int64_t maxClockAge = 7305LL * 86400; // 約20年
     inline bool dateAcceptable(int64_t epoch, int64_t build_epoch)
     {
-        return epoch >= build_epoch;
+        return epoch >= build_epoch && epoch - build_epoch <= maxClockAge;
+    }
+
+    // PHP とプロキシの生成時差を許す。全行が妥当で最古から最新まで
+    // 1送信周期（10秒）以内なら最新を使い、違反があれば Date だけ無効。
+    struct Dates
+    {
+        int64_t earliest = -1, latest = -1;
+        bool invalid = false;
+
+        void add(const char *text, int64_t build_epoch)
+        {
+            int64_t epoch;
+            if (!parseImfFixdate(text, epoch) || !dateAcceptable(epoch, build_epoch))
+            {
+                invalid = true;
+                return;
+            }
+            if (earliest < 0 || epoch < earliest) earliest = epoch;
+            if (epoch > latest) latest = epoch;
+        }
+
+        bool valid() const { return !invalid && earliest >= 0 && latest - earliest <= 10; }
+    };
+
+    struct ConnectFailures
+    {
+        unsigned count = 0;
+
+        bool needsSync(bool connectFailed)
+        {
+            // 10秒周期で単発の切断を許し、3回連続なら次周期から再同期。
+            if (!connectFailed) count = 0;
+            else if (++count >= 3)
+            {
+                count = 0;
+                return true;
+            }
+            return false;
+        }
+    };
+
+    enum class Clock { Current, Build, Ntp };
+
+    // Build は時計がビルド時刻より前のときだけ timeset 側で選ぶ。
+    inline Clock nextClock(Clock tried, bool connectFailed, bool ntpEnabled)
+    {
+        if (connectFailed && ntpEnabled && tried != Clock::Ntp) return Clock::Ntp;
+        return Clock::Current;
     }
 
     enum class RetryDecision
