@@ -4,6 +4,7 @@
 #include <Adafruit_SGP30.h>
 #include <M5UnitENV.h>
 #include <board_config.hpp>
+#include <i2c_recovery.hpp>
 
 namespace sensors {
 namespace {
@@ -42,7 +43,53 @@ struct Device {
         if (ok) failures = 0;
         else if (++failures >= 3) begin(false);
     }
+    // バス復帰後、次の周期から直ちに初期化し直すためのリセット。
+    void reset() {
+        active = waiting = false;
+        failures = 0;
+    }
 } shtState, qmpState, scdState, sgpState;
+
+// SCD4X の停止待ちの状態。バス復帰時に measureScd の外から戻すため外に置く。
+bool scdStopping = false, scdAddressed = false;
+uint32_t scdStarted = 0;
+i2c_recovery::Tracker recovery;
+
+// バス復帰: SDA が Low のままなら SCL を最大9回切り替えて相手に送信を
+// 終えさせ、STOP 条件を作ってから Wire を再開し、全センサーを
+// 未初期化に戻す。再初期化で SGP30 の IAQ アルゴリズムとベースラインは
+// 初期化され、eCO2・TVOC は初期値から再び学習が始まる。SCD4X の
+// 自動自己校正の設定はセンサー側に保持され、失われない。
+void recoverBus() {
+    Wire.end();
+    pinMode(scl, INPUT_PULLUP);
+    pinMode(sda, INPUT_PULLUP);
+    delayMicroseconds(5);
+    if (digitalRead(sda) == LOW) {
+        for (int i = 0; i < 9 && digitalRead(sda) == LOW; ++i) {
+            pinMode(scl, OUTPUT);
+            digitalWrite(scl, LOW);
+            delayMicroseconds(5);
+            pinMode(scl, INPUT_PULLUP);
+            delayMicroseconds(5);
+        }
+    }
+    // STOP 条件: SCL が High の間に SDA を Low から High へ。
+    pinMode(sda, OUTPUT);
+    digitalWrite(sda, LOW);
+    delayMicroseconds(5);
+    pinMode(scl, INPUT_PULLUP);
+    delayMicroseconds(5);
+    pinMode(sda, INPUT_PULLUP);
+    delayMicroseconds(5);
+    Wire.begin(static_cast<int>(sda), scl, frequency);
+    shtState.reset();
+    qmpState.reset();
+    scdState.reset();
+    sgpState.reset();
+    scdStopping = scdAddressed = false;
+    Serial.println("I2C バス復帰を試行しました");
+}
 
 // SHT3X::update() は受信バイト数と CRC を検証しない。
 // M5Unit-ENV の unit_SHT30 にある高精度単発測定を使い、両方を確認する。
@@ -98,31 +145,29 @@ void measureEnv() {
 }
 
 void measureScd() {
-    static bool stopping = false, addressed = false;
-    static uint32_t started = 0;
     if (!scdState.active) {
         if (!scdState.canBegin()) return;
         // 電源を維持した再起動にも対応。begin 内の停止待ち 500ms を
         // 次のセンサー周期までの待ちに置き換える。初回は _addr が未設定。
-        if (!stopping) {
-            if (addressed) {
-                stopping = scd.stopPeriodicMeasurement(0);
+        if (!scdStopping) {
+            if (scdAddressed) {
+                scdStopping = scd.stopPeriodicMeasurement(0);
             } else {
                 Wire.beginTransmission(scdAddress);
                 Wire.write(SCD4x_COMMAND_STOP_PERIODIC_MEASUREMENT >> 8);
                 Wire.write(SCD4x_COMMAND_STOP_PERIODIC_MEASUREMENT & 0xff);
-                stopping = Wire.endTransmission() == 0;
+                scdStopping = Wire.endTransmission() == 0;
             }
-            started = millis();
-            if (!stopping) scdState.begin(false);
+            scdStarted = millis();
+            if (!scdStopping) scdState.begin(false);
             return;
         }
-        if (millis() - started < 500) return;
-        stopping = false;
-        addressed = true;
+        if (millis() - scdStarted < 500) return;
+        scdStopping = false;
+        scdAddressed = true;
         scdState.begin(scd.begin(&Wire, scdAddress, sda, scl, frequency,
                                  true, true, true, false));
-        started = millis();
+        scdStarted = millis();
         return;
     }
 
@@ -131,10 +176,10 @@ void measureScd() {
     if (scd.readRegister(SCD4x_COMMAND_GET_DATA_READY_STATUS, &status)) {
         if (!(status & 0x07ff)) {
             // 正常な更新待ちと、更新が途絶えた場合を区別する。
-            if (millis() - started <= readings::scdAge) return;
+            if (millis() - scdStarted <= readings::scdAge) return;
         } else if (scd.update()) {
-            started = millis();
-            value.set(started, rounded(scd.getTemperature(), 100, -4000, 8500),
+            scdStarted = millis();
+            value.set(scdStarted, rounded(scd.getTemperature(), 100, -4000, 8500),
                       rounded(scd.getHumidity(), 100, 0, 10000),
                       rounded(scd.getCO2(), 1, 0, 40000));
         }
@@ -198,6 +243,9 @@ void run(void *) {
         measureScd();
         if (envDue) measureEnv();
         envDue = !envDue;
+        // 全グループの失敗が続いたらバス固着を疑い、復帰を試す。
+        // 復帰できない周期は欠測のまま送らない。
+        if (recovery.note(latest().flags() == 31, millis())) recoverBus();
         // 次の IAQ 用。SHT3X が無効なら 0 で前回の補正を解除する。
         if (sgpState.active) sgp.setHumidity(absoluteHumidity(latest().sht));
         if (static_cast<int32_t>(millis() - next) >= 0) next = millis() + 1000;

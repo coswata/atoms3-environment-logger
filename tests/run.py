@@ -23,6 +23,8 @@ def main():
                        "find server tests -name '*.php' -print0 | xargs -0 -n1 php -l"], check=True)
         address = subprocess.check_output(compose + ["port", "web", "8080"], text=True).strip()
         os.environ["TEST_ADDRESS"] = address
+        apache = subprocess.check_output(compose + ["port", "apache", "80"], text=True).strip()
+        os.environ["TEST_APACHE_ADDRESS"] = apache
         deadline = time.monotonic() + 30
         while True:
             conn = http.client.HTTPConnection(address, timeout=3)
@@ -32,6 +34,22 @@ def main():
                 response.read()
                 if response.status != 401:
                     raise RuntimeError(f"時刻同期の応答が不正です ({response.status})")
+                break
+            except (OSError, http.client.HTTPException):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
+            finally:
+                conn.close()
+        deadline = time.monotonic() + 60
+        while True:
+            conn = http.client.HTTPConnection(apache, timeout=3)
+            try:
+                conn.request("GET", "/readings.php?mode=timeset")
+                response = conn.getresponse()
+                response.read()
+                if response.status != 401:
+                    raise RuntimeError(f"Apache 経由の時刻同期の応答が不正です ({response.status})")
                 break
             except (OSError, http.client.HTTPException):
                 if time.monotonic() >= deadline:

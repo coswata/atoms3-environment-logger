@@ -1,0 +1,5 @@
+FROM php:8.3-apache@sha256:9e14c660ec07090d1d76cfaeecfe4f17808e661457aeec71b25bbc8d00dcf78d
+RUN docker-php-ext-install pdo_mysql
+COPY apache-entrypoint.sh /usr/local/bin/apache-entrypoint.sh
+RUN chmod +x /usr/local/bin/apache-entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/apache-entrypoint.sh"]

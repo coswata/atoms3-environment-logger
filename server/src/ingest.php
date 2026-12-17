@@ -27,22 +27,48 @@ function requestBody(): string
     return $body;
 }
 
+// 認証の早い失敗でも、本物の署名検証と同じ形の HMAC を1回計算してから
+// 401 を返す。失敗理由を応答時間から推測しにくくするためのもので、
+// 処理経路の差（DB アクセスは認証成功後だけ等）まで無くなるわけではない。
+function burnHmac(string $body, array $values): void
+{
+    $canonical = implode("\n", [
+        'environment-readings-v1', 'POST', 'readings', $values['device'] ?? '',
+        $values['timestamp'] ?? '', $values['nonce'] ?? '', strlen($body), hash('sha256', $body),
+    ]) . "\n";
+    $mac = hash_hmac('sha256', $canonical, hex2bin(str_repeat('0', 64)));
+    hash_equals('v1=' . $mac, $values['signature'] ?? '');
+}
+
+function reject401(string $body, array $values): never
+{
+    burnHmac($body, $values);
+    throw new RequestError(401);
+}
+
 function authenticate(array $devices, string $body, int $now): string
 {
     $values = [];
     foreach (SIGNED_HEADERS as $field => [$name, $pattern]) {
-        $value = $_SERVER['HTTP_' . strtoupper(str_replace('-', '_', $name))] ?? '';
-        if (!preg_match($pattern, $value)) {
-            throw new RequestError(401);
+        $values[$field] = $_SERVER['HTTP_' . strtoupper(str_replace('-', '_', $name))] ?? '';
+    }
+    foreach (SIGNED_HEADERS as $field => [$name, $pattern]) {
+        if (!preg_match($pattern, $values[$field])) {
+            reject401($body, $values);
         }
-        $values[$field] = $value;
     }
     $name = $values['device'];
     $device = $devices[$name] ?? [];
     $keys = $device['keys'] ?? null;
     if (($device['enabled'] ?? false) !== true || !is_array($keys) || !array_is_list($keys)
         || count($keys) < 1 || count($keys) > 2 || abs($now - (int)$values['timestamp']) > 300) {
-        throw new RequestError(401);
+        reject401($body, $values);
+    }
+    // 鍵の形式は署名検証の前に全部確認する。1つでも不正ならダミー計算で401。
+    foreach ($keys as $hex) {
+        if (!is_string($hex) || !preg_match('/\A[0-9a-f]{64}\z/', $hex)) {
+            reject401($body, $values);
+        }
     }
     $canonical = implode("\n", [
         'environment-readings-v1', 'POST', 'readings', $name, $values['timestamp'],
@@ -50,9 +76,6 @@ function authenticate(array $devices, string $body, int $now): string
     ]) . "\n";
     $valid = false;
     foreach ($keys as $hex) {
-        if (!is_string($hex) || !preg_match('/\A[0-9a-f]{64}\z/', $hex)) {
-            throw new RequestError(401);
-        }
         $mac = hash_hmac('sha256', $canonical, hex2bin($hex));
         $valid = hash_equals('v1=' . $mac, $values['signature']) || $valid;
     }

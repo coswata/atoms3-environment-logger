@@ -20,7 +20,7 @@ HTTPS は Arduino コアの WiFiClientSecure で直接送受信し、SHA-256 と
 
 ## CI の版更新
 
-Actions は公式リポジトリでタグの参照先コミットを確認し、[CI](../.github/workflows/ci.yml) の SHA とタグコメントを更新する。Docker は `docker buildx imagetools inspect php:8.3-cli` と `docker buildx imagetools inspect mysql:8.4` で各タグの最上位のインデックスの Digest を確認し、[Dockerfile](../tests/Dockerfile) と [compose.yaml](../tests/compose.yaml) の `タグ@sha256:…` を更新する。タグ変更時は秘密情報走査の対象行の形式も見直す。更新後にビルドと統合テストを行う。
+Actions は公式リポジトリでタグの参照先コミットを確認し、[CI](../.github/workflows/ci.yml) の SHA とタグコメントを更新する。Docker は `docker buildx imagetools inspect php:8.3-cli`、`docker buildx imagetools inspect php:8.3-apache`、`docker buildx imagetools inspect mysql:8.4` で各タグの最上位のインデックスの Digest を確認し、[Dockerfile](../tests/Dockerfile)、[Dockerfile.apache](../tests/Dockerfile.apache)、[compose.yaml](../tests/compose.yaml) の `タグ@sha256:…` を更新する。タグ変更時は秘密情報走査の対象行の形式も見直す。更新後にビルドと統合テストを行う。
 
 ## 共通部分
 

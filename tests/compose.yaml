@@ -30,3 +30,24 @@ services:
       - .:/app/tests:ro
     ports:
       - "127.0.0.1::8080"
+  apache:
+    build:
+      context: .
+      dockerfile: Dockerfile.apache
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ENV_LOGGER_CONFIG: /app/tests/site.php
+      TEST_DB_PASSWORD: ${TEST_DB_PASSWORD:?}
+      TEST_KEY: ${TEST_KEY:?}
+      NEXT_KEY: ${NEXT_KEY:?}
+      TEST_VIEWER: ${TEST_VIEWER:?}
+    volumes:
+      # .htaccess.example の検証用。公開範囲は server/public だけを複製する。
+      - ../server/src:/var/www/src:ro
+      - ../server/public:/app/server/public:ro
+      - .:/app/tests:ro
+    ports:
+      # Apache はコンテナの80番で受ける（組み込みサーバーの8080とは別）。
+      - "127.0.0.1::80"

@@ -18,6 +18,7 @@ PRIVATE_NAME = re.compile(
 # テスト用の公式イメージ参照1行だけを許可する。
 IMAGE_LINES = {
     Path("tests/Dockerfile"): rb"FROM php:8\.3-cli@sha256:[a-f0-9]{64}",
+    Path("tests/Dockerfile.apache"): rb"FROM php:8\.3-apache@sha256:[a-f0-9]{64}",
     Path("tests/compose.yaml"): rb"    image: mysql:8\.4@sha256:[a-f0-9]{64}",
 }
 

@@ -1,9 +1,12 @@
 #include <cassert>
 #include <iostream>
+#include "display_color.hpp"
+#include "i2c_recovery.hpp"
 #include "readings.hpp"
 #include "response_deadline.hpp"
 #include "time_sync.hpp"
 #include "upload_auth.hpp"
+#include "wifi_policy.hpp"
 
 int main() {
     using namespace readings;
@@ -102,6 +105,51 @@ int main() {
         assert(nextClock(tried, false, true) == Clock::Current);
         assert(nextClock(tried, false, false) == Clock::Current);
     }
+    // Wi-Fi: 切断が猶予時間を超えて続いたときだけ再接続を許す。
+    using namespace wifi_manager;
+    DisconnectTracker disc;
+    assert(!disc.tripped(false, 1000));
+    assert(!disc.tripped(false, 1000 + kDisconnectGraceMs - 1));
+    assert(disc.tripped(false, 1000 + kDisconnectGraceMs));
+    assert(!disc.tripped(true, 5000));           // 戻れば数え直す
+    assert(!disc.tripped(false, 6000));
+    assert(disc.tripped(false, 6000 + kDisconnectGraceMs));
+    DisconnectTracker wrap;
+    assert(!wrap.tripped(false, UINT32_MAX - 1000));
+    assert(wrap.tripped(false, kDisconnectGraceMs - 1001));  // 桁あふれをまたいでも判定する
+    assert(retryWaitMs(1) == 30000);
+    assert(retryWaitMs(2) == 60000);
+    assert(retryWaitMs(3) == 120000);
+    assert(retryWaitMs(9) == 120000);
+
+    // I2C: 全グループ失敗が続いたときだけ、間隔を空けて復帰を試す。
+    i2c_recovery::Tracker recovery;
+    assert(!recovery.note(true, 0));
+    assert(!recovery.note(true, 1000));
+    assert(!recovery.note(false, 2000));         // 1つでも成功すれば数え直す
+    assert(!recovery.note(true, 3000));
+    assert(!recovery.note(true, 4000));
+    assert(recovery.note(true, 5000));
+    assert(!recovery.note(true, 6000));
+    assert(!recovery.note(true, 7000));
+    assert(!recovery.note(true, 8000));          // 最小間隔の内側では繰り返さない
+    assert(!recovery.note(true, 34999));
+    assert(recovery.note(true, 35000));
+
+    // 画面の背景色: 現行スケッチと同じグラデーションと境界。
+    using namespace display_color;
+    assert(co2Color565(0) == 0x07e0);            // 緑
+    assert(co2Color565(400) == 0x07e0);
+    assert(co2Color565(1000) == 0xffe0);         // 黄
+    assert(co2Color565(2000) == 0xf800);         // 赤
+    assert(co2Color565(40000) == 0xf800);
+    const auto mid1 = co2Color(700);             // 緑と黄の中間
+    assert(mid1.r == 127 && mid1.g == 255 && mid1.b == 0);
+    const auto mid2 = co2Color(1500);            // 黄と赤の中間
+    assert(mid2.r == 255 && mid2.g == 127 && mid2.b == 0);
+    assert(quantize(705) == 700 && quantize(709) == 700 && quantize(710) == 710);
+    assert(co2Color565(705) == co2Color565(700));  // 背景だけ刻みで丸める
+
     assert(!parseImfFixdate("Mon, 06 Nov 1994 08:49:37 GMT", epoch));
     assert(decideRetry(401, 0, true) == RetryDecision::RetryAfterDate);
     assert(decideRetry(401, 0, false) == RetryDecision::RetryAfterTimeset);

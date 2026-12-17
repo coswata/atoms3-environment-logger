@@ -13,6 +13,9 @@ void WifiManager::setNetworks(const String ssids[], const String passwords[], in
 bool WifiManager::connectOrdered() {
     if (!count_) return false;
     if (WiFi.status() == WL_CONNECTED) {
+        disconnect_.reset();
+        failedCycles_ = 0;
+        connecting_ = false;
         if (!online_) {
             online_ = true;
             ++generation_;
@@ -21,9 +24,13 @@ bool WifiManager::connectOrdered() {
         return true;
     }
     if (online_) {
+        // 切断が猶予時間を超えて続いた場合だけ切断として扱う。送信中は
+        // 猶予を超えていても再接続を始めず、送信が終わるまで待つ。
+        if (sendActive_ || !disconnect_.tripped(false, millis())) return false;
         online_ = connecting_ = false;
-        next_ = wait_ = 0;
+        next_ = wait_ = start_ = 0;
     }
+    if (sendActive_) return false;
     if (millis() - start_ < wait_) return false;
     start_ = millis();
     if (connecting_) {
@@ -31,7 +38,7 @@ bool WifiManager::connectOrdered() {
         connecting_ = false;
         if (++next_ == count_) {
             next_ = 0;
-            wait_ = 30000;
+            wait_ = retryWaitMs(++failedCycles_);
         } else {
             wait_ = 100;
         }

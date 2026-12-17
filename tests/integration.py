@@ -44,10 +44,20 @@ def sign(body, device=DEVICE, key=KEY, timestamp=None, nonce=None):
             "X-Request-Timestamp": stamp, "X-Request-Nonce": nonce, "X-Request-Signature": "v1=" + signature}
 
 
+_schema_loaded = False
+
+
+def load_schema():
+    global _schema_loaded
+    if not _schema_loaded:
+        sql(Path("../server/schema.sql").read_text(encoding="utf-8"))
+        _schema_loaded = True
+
+
 class Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        sql(Path("../server/schema.sql").read_text(encoding="utf-8"))
+        load_schema()
 
     def setUp(self):
         sql("DELETE FROM readings; DELETE FROM devices;")
@@ -128,6 +138,8 @@ class Integration(unittest.TestCase):
                 self.assertEqual(self.post(401, device=name), error)
         for delta in (-320, 320):
             self.assertEqual(self.post(401, timestamp=int(time.time()) + delta), error)
+        self.assertEqual(self.post(401, timestamp="abc"), error)
+        self.assertEqual(self.post(401, nonce="Z" * 32), error)
         body = json.dumps(self.row).encode()
         self.assertEqual(self.request("/readings.php", 401, body + b" ", sign(body)), error)
         for name in sign(body):
@@ -286,6 +298,52 @@ class Integration(unittest.TestCase):
                 "exec", "-T", "-e", "ENV_LOGGER_CONFIG=" + path, "-e", "REQUEST_METHOD=POST",
                 "-e", "HTTP_X_FORWARDED_PROTO=https", "web", "php", "server/public/readings.php"])
             self.assertEqual(json.loads(response)["error"]["code"], CODES[status])
+
+
+class ApacheDeployment(unittest.TestCase):
+    """実 Apache + mod_php で .htaccess.example の配置例を検証する。"""
+
+    @classmethod
+    def setUpClass(cls):
+        if "TEST_APACHE_ADDRESS" not in os.environ:
+            raise unittest.SkipTest("TEST_APACHE_ADDRESS がありません")
+        load_schema()
+
+    def setUp(self):
+        sql("DELETE FROM readings; DELETE FROM devices;")
+        self.row = sample()
+
+    def apache(self, path, expected, body=None, headers=None):
+        conn = http.client.HTTPConnection(os.environ["TEST_APACHE_ADDRESS"], timeout=15)
+        try:
+            conn.request("GET" if body is None else "POST", path, body, headers or {})
+            response = conn.getresponse()
+            payload = response.read()
+            self.assertEqual(response.status, expected, (path, payload[:240]))
+            return payload
+        finally:
+            conn.close()
+
+    def test_pages_and_static_require_auth(self):
+        """未認証では画面・データ・静的ファイルとも401、認証で開く"""
+        for path in ("/index.php", "/data.php", "/dashboard.js", "/style.css"):
+            self.apache(path, 401)
+        bad = "Basic " + base64.b64encode(b"viewer:invalid").decode()
+        self.apache("/index.php", 401, headers={"Authorization": bad})
+        html = self.apache("/index.php", 200, headers={"Authorization": VIEWER}).decode()
+        self.assertEqual(html.count("<canvas"), 4)
+        self.assertIn(b"latest", self.apache("/data.php", 200, headers={"Authorization": VIEWER}))
+        self.assertTrue(self.apache("/dashboard.js", 200, headers={"Authorization": VIEWER}))
+        self.assertTrue(self.apache("/style.css", 200, headers={"Authorization": VIEWER}))
+
+    def test_readings_bypasses_basic(self):
+        """readings.php は Basic 例外でも PHP に届き、署名で認証する"""
+        payload = self.apache("/readings.php?mode=timeset", 401)
+        self.assertEqual(json.loads(payload)["error"]["code"], CODES[401])
+        body = json.dumps(self.row).encode()
+        result = self.apache("/readings.php", 200, body, sign(body))
+        self.assertEqual(json.loads(result), {"ok": True})
+        self.assertEqual(sql("SELECT COUNT(*) FROM readings"), [["1"]])
 
 
 if __name__ == "__main__":

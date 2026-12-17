@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <device_config.hpp>
+#include <display_color.hpp>
 #include <wifi_manager.hpp>
 #include <ota_manager.hpp>
 #include <upload_client.hpp>
@@ -12,7 +13,6 @@
 namespace {
 constexpr uint32_t sendIntervalMs = 10000;
 constexpr uint32_t displayIntervalMs = 2000;
-constexpr int yellowPpm = 1000, redPpm = 1500;
 
 device_config::Config config;
 wifi_manager::WifiManager wifi;
@@ -23,8 +23,13 @@ void uploadTask(void *) {
     uint32_t next = millis() + sendIntervalMs;
     for (;;) {
         if (static_cast<int32_t>(millis() - next) >= 0) {
-            if (WiFi.status() == WL_CONNECTED && !upload_client::send(config, sensors::latest))
-                Serial.println("送信または時刻同期に失敗しました");
+            if (WiFi.status() == WL_CONNECTED) {
+                // 送信の最中は Wi-Fi の再接続を始めない。
+                wifi.setSendActive(true);
+                const bool sent = upload_client::send(config, sensors::latest);
+                wifi.setSendActive(false);
+                if (!sent) Serial.println("送信または時刻同期に失敗しました");
+            }
             // 処理中に過ぎた周期は欠測とし、まとめて送らない。
             do { next += sendIntervalMs; } while (static_cast<int32_t>(millis() - next) >= 0);
         }
@@ -35,8 +40,8 @@ void uploadTask(void *) {
 void display(bool online) {
     auto s = sensors::latest();
     const int ppm = s.scd.third;
-    const uint16_t bg = ppm == readings::missing ? 0xbdf7 :
-                        ppm >= redPpm ? 0xf986 : ppm >= yellowPpm ? 0xffe0 : 0x47ea;
+    // 背景は現行スケッチと同じ CO2 グラデーション。欠測時は灰色。
+    const uint16_t bg = ppm == readings::missing ? 0xbdf7 : display_color::co2Color565(ppm);
     auto &lcd = M5.Display;
     static uint16_t previousBg = 0;
     static const char *previousStatus = nullptr;
