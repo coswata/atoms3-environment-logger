@@ -1,0 +1,45 @@
+# 実機検証用ステージング。さくらの前に LAN 内でサーバー側一式を動かす。
+# 値は .env から読む（.env.example を複製して編集する）。秘密値はコミットしない。
+name: atoms3-environment-logger
+
+services:
+  db:
+    image: mysql:8.4@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
+    environment:
+      MYSQL_DATABASE: ${STAGING_DB_NAME:-envlogger}
+      MYSQL_USER: ${STAGING_DB_USER:-envlogger}
+      MYSQL_PASSWORD: ${STAGING_DB_PASSWORD:?STAGING_DB_PASSWORD を .env に設定してください}
+      MYSQL_ROOT_PASSWORD: ${STAGING_DB_ROOT_PASSWORD:?STAGING_DB_ROOT_PASSWORD を .env に設定してください}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ../server/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql --protocol=TCP -h127.0.0.1 -u$$MYSQL_USER $$MYSQL_DATABASE -e 'SELECT 1'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+    restart: unless-stopped
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ENV_LOGGER_CONFIG: /var/www/private/config.php
+      STAGING_SERVER_NAME: ${STAGING_SERVER_NAME:-env-logger.local}
+      STAGING_VIEWER_USER: ${STAGING_VIEWER_USER:-viewer}
+    volumes:
+      # サーバーコードはリポジトリの server/ をそのまま使う。
+      - ../server/src:/var/www/src:ro
+      - ../server/public:/app/server/public:ro
+      - ./certs:/etc/ssl/staging:ro
+      - ./secrets:/run/secrets-staging:ro
+    ports:
+      - "${STAGING_HTTPS_PORT:-8443}:443"
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+    name: ${STAGING_VOLUME_NAME:-atoms3-staging-mysql-data}

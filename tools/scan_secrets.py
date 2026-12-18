@@ -20,6 +20,8 @@ IMAGE_LINES = {
     Path("tests/Dockerfile"): rb"FROM php:8\.3-cli@sha256:[a-f0-9]{64}",
     Path("tests/Dockerfile.apache"): rb"FROM php:8\.3-apache@sha256:[a-f0-9]{64}",
     Path("tests/compose.yaml"): rb"    image: mysql:8\.4@sha256:[a-f0-9]{64}",
+    Path("staging/Dockerfile"): rb"FROM php:8\.3-apache@sha256:[a-f0-9]{64}",
+    Path("staging/compose.yaml"): rb"    image: mysql:8\.4@sha256:[a-f0-9]{64}",
 }
 
 

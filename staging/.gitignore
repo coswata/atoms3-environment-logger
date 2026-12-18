@@ -1,0 +1,5 @@
+# ステージングの実設定・鍵・証明書はコミットしない。
+.env
+certs/
+secrets/*
+!secrets/*.example
