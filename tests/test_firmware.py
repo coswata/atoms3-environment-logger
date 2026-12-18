@@ -30,7 +30,7 @@ class Contract(unittest.TestCase):
             test = Path(directory) / "contract"
             subprocess.run(["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
                             "-I", FW / "lib/upload_client/src", "-I", FW / "lib/wifi_manager/src",
-                            "-I", FW / "lib/i2c_recovery/src", "-I", FW / "lib/display_color/src",
+                            "-I", FW / "lib/i2c_recovery/src", "-I", FW / "lib/reboot_guard/src", "-I", FW / "lib/display_color/src",
                             ROOT / "tests/firmware.cpp", "-o", test], check=True)
             result = subprocess.check_output([test], input=hashlib.sha256(body).hexdigest().encode())
         actual, canonical = result.split(b"\n", 1)

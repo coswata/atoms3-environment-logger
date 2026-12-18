@@ -36,4 +36,24 @@ namespace i2c_recovery
             return true;
         }
     };
+
+    // バス復帰を試しても全グループの失敗が続く場合の、再起動への
+    // 格上げの判定。復帰の試行回数を数え、成功した周期があれば
+    // 数え直す。再起動そのものは reboot_guard が頻度上限を見て行う。
+    constexpr unsigned kRecoveryAttemptsBeforeReboot = 3;
+
+    struct Escalation
+    {
+        unsigned attempts = 0;
+
+        // バス復帰の試行を1回記録する。再起動へ格上げすべきときだけ true。
+        bool noteAttempt()
+        {
+            ++attempts;
+            return attempts >= kRecoveryAttemptsBeforeReboot;
+        }
+
+        // 1つでもセンサーが成功した周期があったら数え直す。
+        void noteSuccess() { attempts = 0; }
+    };
 }

@@ -4,9 +4,13 @@
 #include <esp_system.h>
 #include <cstdio>
 #include <cstring>
+#include "build_version.h"
 #include <device_config.hpp>
 #include <display_color.hpp>
 #include <failure_log.hpp>
+#include <reboot_guard.hpp>
+#include <time.h>
+#include <wifi_escape.hpp>
 #include <wifi_manager.hpp>
 #include <ota_manager.hpp>
 #include <upload_client.hpp>
@@ -15,11 +19,14 @@
 namespace {
 constexpr uint32_t sendIntervalMs = 10000;
 constexpr uint32_t displayIntervalMs = 2000;
-// 初版を 1.0.0 とし、接続系ログの追加で 1.1.0。
-constexpr char kFirmwareVersion[] = "1.1.0";
+// 初版を 1.0.0 とし、接続系ログの追加で 1.1.0、復旧の見張り
+// （Wi-Fi 脱出と I2C 再起動への格上げ）の追加で 1.2.0。
+constexpr char kFirmwareVersion[] = "1.2.0";
 
 device_config::Config config;
 wifi_manager::WifiManager wifi;
+wifi_manager::SendFailureTracker escapeTracker;
+RTC_DATA_ATTR wifi_manager::Avoidance avoidanceState;
 ota_manager::OtaManager ota;
 bool configured = false;
 
@@ -68,6 +75,66 @@ void printWifiStateFull(unsigned consecutive) {
     }
 }
 
+// 送信失敗が続いたときの回線の見直し（timercam 方針9の脱出）。
+// 現在の回線以外を優先順に試し、サーバーへの到達まで確認できた
+// 回線を採用する。現在の回線は最後に試す。どこも到達できなければ
+// 接続できた回線（元の回線を優先）に留まり、見直しの失敗が続く
+// 場合は再起動へ格上げする。
+void performLineReview() {
+    const int64_t now = static_cast<int64_t>(time(nullptr));
+    const bool trusted = now >= BUILD_EPOCH_SECONDS;
+    avoidanceState.ensureInit();
+    const int current = wifi.connectedIndex();
+    const int count = wifi.networkCount();
+    bool avoidedFlags[wifi_manager::kMaxAvoidNetworks] = {};
+    for (int i = 0; i < count; ++i)
+        avoidedFlags[i] = avoidanceState.avoided(i, now, trusted);
+    int order[wifi_manager::kMaxAvoidNetworks];
+    const int n = wifi_manager::reviewOrder(current, avoidedFlags, count, order);
+    Serial.printf("[Wi-Fi] 送信失敗が続いたため回線を見直します 現在=%s\n",
+                  current >= 0 ? wifi.ssidAt(current).c_str() : "(なし)");
+    wifi.beginReview();
+    int adopted = -1;
+    int fallback = -1;
+    for (int k = 0; k < n; ++k) {
+        const int index = order[k];
+        if (!wifi.connectCandidate(index, 10000)) {
+            avoidanceState.noteFailure(index, now, trusted);
+            Serial.printf("[Wi-Fi] 回線の見直し: SSID=%s 接続できませんでした\n",
+                          wifi.ssidAt(index).c_str());
+            continue;
+        }
+        if (upload_client::probeReachable(config)) {
+            adopted = index;
+            break;
+        }
+        avoidanceState.noteFailure(index, now, trusted);
+        Serial.printf("[Wi-Fi] 回線の見直し: SSID=%s サーバーへ届きませんでした\n",
+                      wifi.ssidAt(index).c_str());
+        // 到達はできなかったが接続はできた回線。元の回線を優先して控える。
+        if (fallback < 0 || index == current) fallback = index;
+    }
+    if (adopted >= 0) {
+        wifi.endReview(adopted);
+        avoidanceState.noteSuccess(adopted);
+        escapeTracker.noteReviewAdopted();
+        Serial.printf("[Wi-Fi] 回線を見直しました SSID=%s\n",
+                      wifi.ssidAt(adopted).c_str());
+        return;
+    }
+    // 到達できる回線が無い。接続できた回線（元の回線を優先）に留まる。
+    // サーバー側の障害で全回線が到達できないときに、回線を渡り歩き
+    // 続けないため（timercam 方針9と同じ）。
+    if (fallback >= 0 && wifi.connectedIndex() != fallback)
+        wifi.connectCandidate(fallback, 10000);
+    wifi.endReview(wifi.connectedIndex());
+    escapeTracker.noteReviewFailed();
+    Serial.printf("[Wi-Fi] 回線の見直し: サーバーへ届く回線がありませんでした"
+                  "（見直しの失敗 %u 回）\n", escapeTracker.failedReviews);
+    if (escapeTracker.rebootDue())
+        reboot_guard::requestReboot("Wi-Fi送信失敗の継続");
+}
+
 void uploadTask(void *) {
     upload_client::FailureLog failureLog;
     uint32_t next = millis() + sendIntervalMs;
@@ -82,14 +149,20 @@ void uploadTask(void *) {
             }
             if (sent) {
                 const unsigned ended = failureLog.noteSuccess();
+                escapeTracker.noteSuccess();
                 if (ended)
                     Serial.printf("[送信] 復帰しました（連続失敗 %u 回で終了）\n", ended);
             } else {
+                const bool wasConnected = WiFi.status() == WL_CONNECTED;
                 const bool dump = failureLog.noteFailure(millis());
                 Serial.printf("[送信] 失敗しました（連続 %u 回）",
                               failureLog.consecutive);
                 printWifiStateShort();
                 if (dump) printWifiStateFull(failureLog.consecutive);
+                // 接続できているのに送れない場合だけ、回線の見直しを
+                // 数える。切断中は通常の再接続（connectOrdered）の領分。
+                if (wasConnected && escapeTracker.noteFailure())
+                    performLineReview();
             }
             // 処理中に過ぎた周期は欠測とし、まとめて送らない。
             do { next += sendIntervalMs; } while (static_cast<int32_t>(millis() - next) >= 0);

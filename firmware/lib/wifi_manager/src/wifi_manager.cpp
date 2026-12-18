@@ -63,8 +63,48 @@ void WifiManager::setNetworks(const String ssids[], const String passwords[], in
     }
 }
 
+int WifiManager::connectedIndex() const {
+    if (WiFi.status() != WL_CONNECTED) return -1;
+    const String ssid = WiFi.SSID();
+    for (int i = 0; i < count_; ++i)
+        if (ssids_[i] == ssid) return i;
+    return -1;
+}
+
+bool WifiManager::connectCandidate(int index, uint32_t timeoutMs) {
+    if (index < 0 || index >= count_) return false;
+    WiFi.disconnect();
+    delay(100);
+    Serial.printf("[Wi-Fi] 接続を試みます SSID=%s（%d/%d）\n",
+                  ssids_[index].c_str(), index + 1, count_);
+    WiFi.begin(ssids_[index].c_str(), passwords_[index].c_str());
+    const uint32_t start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs)
+        delay(50);
+    return WiFi.status() == WL_CONNECTED;
+}
+
+void WifiManager::endReview(int connectedIndex) {
+    reviewActive_ = false;
+    connecting_ = false;
+    if (connectedIndex >= 0) {
+        // 見直しの結果つながっている回線を、通常の接続状態として
+        // 引き継ぐ。回線が変わり得るため世代は進め、OTA を張り直す。
+        disconnect_.reset();
+        failedCycles_ = 0;
+        online_ = true;
+        ++generation_;
+    } else {
+        online_ = false;
+        next_ = wait_ = start_ = 0;
+    }
+}
+
 bool WifiManager::connectOrdered() {
     if (!count_) return false;
+    // 回線見直しの間は送信タスクが接続を進める。こちらは状態を
+    // 触らず、接続しているかどうかだけを返す。
+    if (reviewActive_) return WiFi.status() == WL_CONNECTED;
     if (WiFi.status() == WL_CONNECTED) {
         disconnect_.reset();
         failedCycles_ = 0;

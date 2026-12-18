@@ -5,6 +5,7 @@
 #include <M5UnitENV.h>
 #include <board_config.hpp>
 #include <i2c_recovery.hpp>
+#include <reboot_guard.hpp>
 
 namespace sensors {
 namespace {
@@ -54,6 +55,7 @@ struct Device {
 bool scdStopping = false, scdAddressed = false;
 uint32_t scdStarted = 0;
 i2c_recovery::Tracker recovery;
+i2c_recovery::Escalation i2cEscalation;
 
 // バス復帰: SDA が Low のままなら SCL を最大9回切り替えて相手に送信を
 // 終えさせ、STOP 条件を作ってから Wire を再開し、全センサーを
@@ -244,8 +246,15 @@ void run(void *) {
         if (envDue) measureEnv();
         envDue = !envDue;
         // 全グループの失敗が続いたらバス固着を疑い、復帰を試す。
-        // 復帰できない周期は欠測のまま送らない。
-        if (recovery.note(latest().flags() == 31, millis())) recoverBus();
+        // 復帰できない周期は欠測のまま送らない。復帰を試しても
+        // 失敗が続く場合は、再起動へ格上げする（頻度上限つき）。
+        const bool allFailed = latest().flags() == 31;
+        if (!allFailed) i2cEscalation.noteSuccess();
+        if (recovery.note(allFailed, millis())) {
+            recoverBus();
+            if (i2cEscalation.noteAttempt())
+                reboot_guard::requestReboot("I2Cバス固着");
+        }
         // 次の IAQ 用。SHT3X が無効なら 0 で前回の補正を解除する。
         if (sgpState.active) sgp.setHumidity(absoluteHumidity(latest().sht));
         if (static_cast<int32_t>(millis() - next) >= 0) next = millis() + 1000;

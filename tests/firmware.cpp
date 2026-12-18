@@ -5,9 +5,11 @@
 #include "failure_log.hpp"
 #include "i2c_recovery.hpp"
 #include "readings.hpp"
+#include "reboot_guard.hpp"
 #include "response_deadline.hpp"
 #include "time_sync.hpp"
 #include "upload_auth.hpp"
+#include "wifi_escape.hpp"
 #include "wifi_policy.hpp"
 
 int main() {
@@ -185,4 +187,87 @@ int main() {
     assert(upload_client::expired(9000, 0, 8999));
     assert(upload_client::expired(3000, 0, 0));
     assert(!upload_client::expired(50, UINT32_MAX - 200, 0));
+
+    // Wi-Fi 脱出: 連続6回の送信失敗で見直しが発動し、成功で数え直す。
+    {
+        using namespace wifi_manager;
+        SendFailureTracker tracker;
+        for (int i = 0; i < 5; ++i) assert(!tracker.noteFailure());
+        assert(tracker.noteFailure());           // 6回目で発動
+        assert(!tracker.noteFailure());          // 発動後は数え直し
+        tracker.noteReviewFailed();
+        tracker.noteReviewFailed();
+        assert(!tracker.rebootDue());
+        tracker.noteReviewFailed();
+        assert(tracker.rebootDue());             // 見直しの失敗3回で格上げ
+        tracker.noteSuccess();
+        assert(!tracker.rebootDue());
+        for (int i = 0; i < 5; ++i) assert(!tracker.noteFailure());
+        assert(tracker.noteFailure());
+        tracker.noteReviewFailed();
+        tracker.noteReviewAdopted();             // 採用できれば失敗は数え直す
+        assert(!tracker.rebootDue());
+    }
+    // 回避: 時計が合っている間だけ記録し、期間が過ぎれば解ける。
+    {
+        using namespace wifi_manager;
+        Avoidance avoidance;
+        avoidance.ensureInit();
+        const int64_t t0 = 1800000000;
+        assert(!avoidance.avoided(0, t0, true));
+        avoidance.noteFailure(0, t0, false);     // 時計が合わなければ記録しない
+        assert(!avoidance.avoided(0, t0, true));
+        avoidance.noteFailure(0, t0, true);
+        assert(avoidance.avoided(0, t0, true));
+        assert(avoidance.avoided(0, t0 + kAvoidWindowSec - 1, true));
+        assert(!avoidance.avoided(0, t0 + kAvoidWindowSec, true));
+        assert(!avoidance.avoided(0, t0, false)); // 判定も時計が要る
+        assert(!avoidance.avoided(1, t0, true));  // 他の回線には影響しない
+        avoidance.noteFailure(0, t0, true);
+        avoidance.noteSuccess(0);                 // 成功したら解除
+        assert(!avoidance.avoided(0, t0, true));
+        avoidance.noteFailure(3, t0, true);       // 範囲外は無視
+        avoidance.noteFailure(-1, t0, true);
+    }
+    // 見直しの順序: 現在以外を優先順（回避中は後回し）、現在は最後。
+    {
+        using namespace wifi_manager;
+        int order[kMaxAvoidNetworks];
+        const bool none[3] = {false, false, false};
+        assert(reviewOrder(2, none, 3, order) == 3);
+        assert(order[0] == 0 && order[1] == 1 && order[2] == 2);
+        const bool avoid0[3] = {true, false, false};
+        assert(reviewOrder(2, avoid0, 3, order) == 3);
+        assert(order[0] == 1 && order[1] == 0 && order[2] == 2);
+        assert(reviewOrder(0, none, 3, order) == 3);
+        assert(order[0] == 1 && order[1] == 2 && order[2] == 0);
+        assert(reviewOrder(-1, none, 3, order) == 3);
+        assert(order[0] == 0 && order[1] == 1 && order[2] == 2);
+        assert(reviewOrder(1, none, 2, order) == 2);
+        assert(order[0] == 0 && order[1] == 1);
+    }
+    // 再起動の上限: 1時間に3回まで。窓が過ぎれば数え直す。
+    {
+        reboot_guard::RebootGuard guard;
+        const int64_t t0 = 1800000000;
+        assert(guard.allow(t0));
+        assert(guard.allow(t0 + 60));
+        assert(guard.allow(t0 + 120));
+        assert(!guard.allow(t0 + 180));
+        assert(guard.allow(t0 + reboot_guard::kWindowSec));
+        assert(guard.allow(t0 + reboot_guard::kWindowSec + 10));
+        reboot_guard::RebootGuard rewound;
+        assert(rewound.allow(t0 + 1000));
+        assert(rewound.allow(t0));               // 巻き戻りでは固まらない
+    }
+    // I2C 格上げ: 復帰の試行3回で発動し、成功周期で数え直す。
+    {
+        i2c_recovery::Escalation escalation;
+        assert(!escalation.noteAttempt());
+        assert(!escalation.noteAttempt());
+        escalation.noteSuccess();
+        assert(!escalation.noteAttempt());
+        assert(!escalation.noteAttempt());
+        assert(escalation.noteAttempt());
+    }
 }

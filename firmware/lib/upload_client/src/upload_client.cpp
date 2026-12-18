@@ -213,6 +213,13 @@ bool timeset(const Config &config, bool allowFallback) {
 }
 }
 
+bool probeReachable(const Config &config) {
+    // timeset と同じ経路（TLS 接続＋要求の書き込み＋応答ヘッダー）で
+    // 確認する。応答の成否は問わず、HTTP 状態が取れれば到達とみなす。
+    const auto result = requestHttp(config, "");
+    return !result.connectFailed && result.status != 0;
+}
+
 bool send(const Config &config, readings::Sample (*latest)()) {
     if (!synced && !timeset(config, true)) return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
