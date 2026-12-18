@@ -44,3 +44,5 @@
 **CO₂ の推移から在宅状況を推測できます。** HTTPS と閲覧認証を必須とし、実設定・NVS イメージ・鍵をリポジトリや公開場所に置かないでください。端末送信には HMAC、OTA には別のパスワードを使います。[セキュリティ](SECURITY.md) に運用上の注意をまとめています。
 
 [テスト手順](tests/README.md) と [依存版](docs/libraries.md) を参照してください。本プロジェクトは BSD-3-Clause License で公開しています（[LICENSE](LICENSE) 参照）。[第三者の著作権・ライセンス表示](THIRD_PARTY_NOTICES.md) は各該当部分に適用されます。
+
+個人利用のために公開しているプロジェクトです。Issue や Pull Request への対応は保証しません。利用は自己責任でお願いします。
