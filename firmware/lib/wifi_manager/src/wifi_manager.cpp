@@ -1,5 +1,6 @@
 #include "wifi_manager.hpp"
 #include <WiFi.h>
+#include <pmk_cache.hpp>
 
 namespace wifi_manager {
 namespace {
@@ -74,6 +75,7 @@ int WifiManager::connectedIndex() const {
 bool WifiManager::connectCandidate(int index, uint32_t timeoutMs) {
     if (index < 0 || index >= count_) return false;
     WiFi.disconnect();
+    pmk_cache::applyDisable();
     delay(100);
     Serial.printf("[Wi-Fi] 接続を試みます SSID=%s（%d/%d）\n",
                   ssids_[index].c_str(), index + 1, count_);
@@ -147,6 +149,7 @@ bool WifiManager::connectOrdered() {
     } else {
         Serial.printf("[Wi-Fi] 接続を試みます SSID=%s（%d/%d）\n",
                       ssids_[next_].c_str(), next_ + 1, count_);
+        pmk_cache::applyDisable();
         WiFi.begin(ssids_[next_].c_str(), passwords_[next_].c_str());
         connecting_ = true;
         wait_ = 10000;

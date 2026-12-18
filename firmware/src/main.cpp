@@ -13,6 +13,7 @@
 #include <wifi_escape.hpp>
 #include <wifi_manager.hpp>
 #include <ota_manager.hpp>
+#include <pmk_cache.hpp>
 #include <upload_client.hpp>
 #include "sensors.hpp"
 
@@ -20,8 +21,9 @@ namespace {
 constexpr uint32_t sendIntervalMs = 10000;
 constexpr uint32_t displayIntervalMs = 2000;
 // 初版を 1.0.0 とし、接続系ログの追加で 1.1.0、復旧の見張り
-// （Wi-Fi 脱出と I2C 再起動への格上げ）の追加で 1.2.0。
-constexpr char kFirmwareVersion[] = "1.2.0";
+// （Wi-Fi 脱出と I2C 再起動への格上げ）の追加で 1.2.0、
+// PMK キャッシュの無効化で 1.2.1。
+constexpr char kFirmwareVersion[] = "1.2.1";
 
 device_config::Config config;
 wifi_manager::WifiManager wifi;
@@ -250,6 +252,9 @@ void setup() {
     ota.setCredentials(config.ota_hostname, config.ota_password);
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
+    const bool pmkDisabled = pmk_cache::applyDisable();
+    Serial.printf("[起動] PMKキャッシュ無効化: %s（ファームウェア %s）\n",
+                  pmkDisabled ? "有効" : "確認できませんでした", kFirmwareVersion);
     wifi.attachEvents();
     WiFi.setSleep(false);
     WiFi.setAutoReconnect(false);
