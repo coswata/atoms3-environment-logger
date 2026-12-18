@@ -1,6 +1,8 @@
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include "display_color.hpp"
+#include "failure_log.hpp"
 #include "i2c_recovery.hpp"
 #include "readings.hpp"
 #include "response_deadline.hpp"
@@ -121,6 +123,31 @@ int main() {
     assert(retryWaitMs(2) == 60000);
     assert(retryWaitMs(3) == 120000);
     assert(retryWaitMs(9) == 120000);
+    // 切断理由コードの説明: 主要なコードは専用の文言、未知は「不明」。
+    assert(std::strcmp(disconnectReasonText(201), "APが見つからない") == 0);
+    assert(std::strcmp(disconnectReasonText(202), "認証失敗") == 0);
+    assert(std::strcmp(disconnectReasonText(15), "4ウェイハンドシェイク時間切れ") == 0);
+    assert(std::strcmp(disconnectReasonText(16), "グループ鍵更新の時間切れ") == 0);
+    assert(std::strcmp(disconnectReasonText(8), "関連付けを解いて離脱") == 0);
+    assert(std::strcmp(disconnectReasonText(999), "不明") == 0);
+    assert(std::strcmp(disconnectReasonText(-1), "不明") == 0);
+
+    // 送信失敗の記録: 最初の失敗と60秒ごとのダンプ、成功での復帰回数。
+    using namespace upload_client;
+    FailureLog failureLog;
+    assert(failureLog.noteFailure(1000));        // 最初の失敗は必ず出す
+    assert(!failureLog.noteFailure(11000));
+    assert(!failureLog.noteFailure(60999));
+    assert(failureLog.noteFailure(61000));       // 60秒空けば出す
+    assert(failureLog.consecutive == 4);
+    assert(failureLog.noteSuccess() == 4);
+    assert(failureLog.consecutive == 0);
+    assert(failureLog.noteSuccess() == 0);       // 失敗が無ければ復帰扱いにしない
+    assert(failureLog.noteFailure(200000));      // 復帰後の最初の失敗は出す
+    FailureLog wrapLog;
+    assert(wrapLog.noteFailure(UINT32_MAX - 1000));
+    assert(!wrapLog.noteFailure(1000));          // 桁あふれをまたいでも間隔を守る
+    assert(wrapLog.noteFailure(60000 - 1001));
 
     // I2C: 全グループ失敗が続いたときだけ、間隔を空けて復帰を試す。
     i2c_recovery::Tracker recovery;

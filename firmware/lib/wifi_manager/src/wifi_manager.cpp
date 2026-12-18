@@ -2,6 +2,59 @@
 #include <WiFi.h>
 
 namespace wifi_manager {
+namespace {
+// イベントハンドラから触れるのは単一の実体だけ（main.cpp の static な1つ）。
+WifiManager *instance = nullptr;
+
+void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+    switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+        Serial.printf("[Wi-Fi] 接続完了 SSID=%s BSSID=%s IP=%s RSSI=%d dBm ch=%d\n",
+                      WiFi.SSID().c_str(), WiFi.BSSIDstr().c_str(),
+                      WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
+        break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+        const int reason = info.wifi_sta_disconnected.reason;
+        if (instance) instance->noteDisconnect(reason);
+        Serial.printf("[Wi-Fi] 切断されました 理由=%d（%s）\n",
+                      reason, disconnectReasonText(reason));
+        break;
+    }
+    case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+        Serial.println("[Wi-Fi] IPアドレスを失いました");
+        break;
+    default:
+        break;
+    }
+}
+
+// 接続試行の失敗時に、見えている AP を出す。切り分け専用で毎回は出さない。
+void logVisibleAps() {
+    const int found = WiFi.scanNetworks(false, true);
+    if (found > 0) {
+        Serial.printf("[Wi-Fi] 周辺のAP（%d件）:\n", found);
+        for (int i = 0; i < found; ++i) {
+            const String ssid = WiFi.SSID(i);
+            Serial.printf("  AP: SSID=%s BSSID=%s ch=%d RSSI=%d dBm\n",
+                          ssid.isEmpty() ? "(非表示)" : ssid.c_str(),
+                          WiFi.BSSIDstr(i).c_str(), WiFi.channel(i), WiFi.RSSI(i));
+        }
+    } else if (found == 0) {
+        Serial.println("[Wi-Fi] 周辺にAPは見えませんでした");
+    } else {
+        Serial.println("[Wi-Fi] APスキャンできませんでした");
+    }
+    if (found >= 0) WiFi.scanDelete();
+}
+}
+
+void WifiManager::attachEvents() {
+    if (eventsAttached_) return;
+    eventsAttached_ = true;
+    instance = this;
+    WiFi.onEvent(onWifiEvent);
+}
+
 void WifiManager::setNetworks(const String ssids[], const String passwords[], int count) {
     count_ = constrain(count, 0, kMaxNetworks);
     for (int i = 0; i < count_; ++i) {
@@ -34,15 +87,26 @@ bool WifiManager::connectOrdered() {
     if (millis() - start_ < wait_) return false;
     start_ = millis();
     if (connecting_) {
+        // 自分で切断する前に、失敗の理由コードを控える（切断イベントで
+        // 上書きされるため）。
+        const int reason = lastReason_;
+        const String failedSsid = ssids_[next_];
         WiFi.disconnect();
         connecting_ = false;
+        Serial.printf("[Wi-Fi] 接続に失敗しました SSID=%s 理由=%d（%s）\n",
+                      failedSsid.c_str(), reason, disconnectReasonText(reason));
+        logVisibleAps();
         if (++next_ == count_) {
             next_ = 0;
             wait_ = retryWaitMs(++failedCycles_);
+            Serial.printf("[Wi-Fi] 全ての接続先で失敗しました。%lu 秒待って再試行します\n",
+                          static_cast<unsigned long>(wait_ / 1000));
         } else {
             wait_ = 100;
         }
     } else {
+        Serial.printf("[Wi-Fi] 接続を試みます SSID=%s（%d/%d）\n",
+                      ssids_[next_].c_str(), next_ + 1, count_);
         WiFi.begin(ssids_[next_].c_str(), passwords_[next_].c_str());
         connecting_ = true;
         wait_ = 10000;

@@ -1,10 +1,12 @@
 #include <Arduino.h>
 #include <M5Unified.h>
 #include <WiFi.h>
+#include <esp_system.h>
 #include <cstdio>
 #include <cstring>
 #include <device_config.hpp>
 #include <display_color.hpp>
+#include <failure_log.hpp>
 #include <wifi_manager.hpp>
 #include <ota_manager.hpp>
 #include <upload_client.hpp>
@@ -13,22 +15,81 @@
 namespace {
 constexpr uint32_t sendIntervalMs = 10000;
 constexpr uint32_t displayIntervalMs = 2000;
+// 初版を 1.0.0 とし、接続系ログの追加で 1.1.0。
+constexpr char kFirmwareVersion[] = "1.1.0";
 
 device_config::Config config;
 wifi_manager::WifiManager wifi;
 ota_manager::OtaManager ota;
 bool configured = false;
 
+const char *resetReasonText(esp_reset_reason_t reason) {
+    switch (reason) {
+    case ESP_RST_POWERON: return "電源投入";
+    case ESP_RST_EXT: return "外部リセット";
+    case ESP_RST_SW: return "ソフトウェア";
+    case ESP_RST_PANIC: return "パニック";
+    case ESP_RST_INT_WDT: return "割り込みウォッチドッグ";
+    case ESP_RST_TASK_WDT: return "タスクウォッチドッグ";
+    case ESP_RST_WDT: return "その他ウォッチドッグ";
+    case ESP_RST_DEEPSLEEP: return "ディープスリープ復帰";
+    case ESP_RST_BROWNOUT: return "電圧低下";
+    case ESP_RST_SDIO: return "SDIO";
+    default: return "不明";
+    }
+}
+
+// 送信失敗のたびに付ける短い Wi-Fi 状態（接続中かどうか・SSID・IP・RSSI）。
+void printWifiStateShort() {
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf(" Wi-Fi: 接続中 SSID=%s IP=%s RSSI=%d dBm\n",
+                      WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+                      WiFi.RSSI());
+    } else {
+        Serial.printf(" Wi-Fi: 未接続（状態コード=%d）\n",
+                      static_cast<int>(WiFi.status()));
+    }
+}
+
+// 失敗が続く間に定期的に出す Wi-Fi 状態一式。
+void printWifiStateFull(unsigned consecutive) {
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("[状態] Wi-Fi: 接続中 SSID=%s BSSID=%s IP=%s RSSI=%d dBm "
+                      "ch=%d 連続失敗=%u回\n",
+                      WiFi.SSID().c_str(), WiFi.BSSIDstr().c_str(),
+                      WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                      WiFi.channel(), consecutive);
+    } else {
+        Serial.printf("[状態] Wi-Fi: 未接続（状態コード=%d）連続失敗=%u回 "
+                      "直近の切断理由=%d（%s）\n",
+                      static_cast<int>(WiFi.status()), consecutive,
+                      wifi.lastDisconnectReason(),
+                      wifi_manager::disconnectReasonText(wifi.lastDisconnectReason()));
+    }
+}
+
 void uploadTask(void *) {
+    upload_client::FailureLog failureLog;
     uint32_t next = millis() + sendIntervalMs;
     for (;;) {
         if (static_cast<int32_t>(millis() - next) >= 0) {
+            bool sent = false;
             if (WiFi.status() == WL_CONNECTED) {
                 // 送信の最中は Wi-Fi の再接続を始めない。
                 wifi.setSendActive(true);
-                const bool sent = upload_client::send(config, sensors::latest);
+                sent = upload_client::send(config, sensors::latest);
                 wifi.setSendActive(false);
-                if (!sent) Serial.println("送信または時刻同期に失敗しました");
+            }
+            if (sent) {
+                const unsigned ended = failureLog.noteSuccess();
+                if (ended)
+                    Serial.printf("[送信] 復帰しました（連続失敗 %u 回で終了）\n", ended);
+            } else {
+                const bool dump = failureLog.noteFailure(millis());
+                Serial.printf("[送信] 失敗しました（連続 %u 回）",
+                              failureLog.consecutive);
+                printWifiStateShort();
+                if (dump) printWifiStateFull(failureLog.consecutive);
             }
             // 処理中に過ぎた周期は欠測とし、まとめて送らない。
             do { next += sendIntervalMs; } while (static_cast<int32_t>(millis() - next) >= 0);
@@ -93,6 +154,9 @@ void display(bool online) {
 
 void setup() {
     Serial.begin(115200);
+    const esp_reset_reason_t reason = esp_reset_reason();
+    Serial.printf("[起動] ファームウェア %s リセット理由=%d（%s）\n",
+                  kFirmwareVersion, static_cast<int>(reason), resetReasonText(reason));
     auto cfg = M5.config();
     cfg.external_display_value = 0;
     cfg.internal_imu = false;
@@ -106,9 +170,14 @@ void setup() {
         return;
     }
     wifi.setNetworks(config.wifi_ssids, config.wifi_passwords, config.wifi_count);
+    Serial.print("[Wi-Fi] 接続先SSIDの順序:");
+    for (int i = 0; i < config.wifi_count; ++i)
+        Serial.printf(" %d=%s", i + 1, config.wifi_ssids[i].c_str());
+    Serial.println();
     ota.setCredentials(config.ota_hostname, config.ota_password);
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
+    wifi.attachEvents();
     WiFi.setSleep(false);
     WiFi.setAutoReconnect(false);
     if (xTaskCreate(uploadTask, "upload", 12288, nullptr, 1, nullptr) != pdPASS)

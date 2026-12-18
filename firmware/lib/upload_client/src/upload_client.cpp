@@ -167,6 +167,14 @@ Response requestHttp(const Config &config, const std::string &body) {
     return readHeaders(client, start);
 }
 
+const char *clockName(Clock clock) {
+    switch (clock) {
+    case Clock::Build: return "ビルド時刻";
+    case Clock::Ntp: return "NTP仮時刻";
+    default: return "現在時刻";
+    }
+}
+
 bool timeset(const Config &config, bool allowFallback) {
     synced = false;
     timeval before = {};
@@ -174,11 +182,26 @@ bool timeset(const Config &config, bool allowFallback) {
     const uint32_t start = micros();
     const Clock tried = before.tv_sec < BUILD_EPOCH_SECONDS ? Clock::Build : pendingClock;
     pendingClock = Clock::Current;
-    if (tried == Clock::Build && !setClock(BUILD_EPOCH_SECONDS)) return false;
-    if (tried == Clock::Ntp && !provisionalClock(config)) return false;
+    if (tried == Clock::Build && !setClock(BUILD_EPOCH_SECONDS)) {
+        Serial.println("[時刻] ビルド時刻の設定に失敗しました");
+        return false;
+    }
+    if (tried == Clock::Ntp && !provisionalClock(config)) {
+        Serial.println("[時刻] NTP仮時刻の取得に失敗しました");
+        return false;
+    }
 
     const auto result = requestHttp(config, "");
     synced = result.status == 401 && result.applyDate();
+    if (synced) {
+        const int64_t jump = static_cast<int64_t>(time(nullptr)) - before.tv_sec;
+        Serial.printf("[時刻] 同期しました 同期元=サーバー応答のDate（試行=%s） 変化=%+lld秒\n",
+                      clockName(tried), static_cast<long long>(jump));
+    } else {
+        Serial.printf("[時刻] 同期に失敗しました 試行=%s 接続失敗=%s HTTP状態=%d\n",
+                      clockName(tried), result.connectFailed ? "あり" : "なし",
+                      result.status);
+    }
     if (!synced && tried != Clock::Current && before.tv_sec >= BUILD_EPOCH_SECONDS) {
         // 障害中に仮時刻を残さない。繰り返しても秒未満を切り捨てない。
         const int64_t usec = before.tv_usec + (micros() - start);
@@ -197,8 +220,15 @@ bool send(const Config &config, readings::Sample (*latest)()) {
         const auto body = sample.json(time(nullptr));
         const auto result = requestHttp(config, body);
         if (failures.needsSync(result.connectFailed)) synced = false;
+        const time_t beforeApply = time(nullptr);
         bool applied = result.applyDate();
-        if (applied) synced = true;
+        if (applied) {
+            synced = true;
+            const int64_t jump = static_cast<int64_t>(time(nullptr)) - beforeApply;
+            if (jump >= 2 || jump <= -2)
+                Serial.printf("[時刻] サーバー応答のDateで補正しました 変化=%+lld秒\n",
+                              static_cast<long long>(jump));
+        }
         using time_sync::RetryDecision;
         switch (time_sync::decideRetry(result.status, attempt, applied)) {
         case RetryDecision::NoRetry:
