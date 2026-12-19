@@ -2,6 +2,8 @@
 declare(strict_types=1);
 
 const BODY_LIMIT = 4096;
+// 測定時刻の受け付け範囲（サーバー時刻との差、秒）。変えるときはこの1か所だけを変える。
+const MEASURED_AT_TOLERANCE_SECONDS = 600;
 const SIGNED_HEADERS = [
     'device' => ['X-Device-Id', DEVICE_NAME],
     'timestamp' => ['X-Request-Timestamp', '/\A(?:0|[1-9][0-9]{0,11})\z/'],
@@ -104,7 +106,7 @@ function validateReading(string $body, int $now): array
     }
     $time = $reading->measured_at ?? null;
     $flags = $reading->error_flags ?? null;
-    if (!is_object($reading) || !is_int($time) || abs($now - $time) > 600
+    if (!is_object($reading) || !is_int($time) || abs($now - $time) > MEASURED_AT_TOLERANCE_SECONDS
         || !is_int($flags) || $flags < 0 || $flags > 31) {
         throw new RequestError(400);
     }

@@ -60,7 +60,7 @@ class Integration(unittest.TestCase):
         load_schema()
 
     def setUp(self):
-        sql("DELETE FROM readings; DELETE FROM devices;")
+        sql("DELETE FROM sensor_readings; DELETE FROM sensors; DELETE FROM devices;")
         self.row = sample()
 
     def request(self, path, expected, body=None, headers=None):
@@ -105,12 +105,29 @@ class Integration(unittest.TestCase):
         self.assertEqual(sql("SELECT * FROM devices"), [])
 
     def test_storage(self):
-        """全保存値、UTC、raw列なし、主キー以外の索引なし"""
+        """案B: センサーごとの行へ展開して保存し、互換ビューが旧形式を再現する"""
         self.post()
+        row = self.row
+        self.assertEqual([r[4] for r in sql("SHOW INDEX FROM sensor_readings")],
+                         ["device_id", "sensor_type", "measured_at"])
+        self.assertEqual(sql("SELECT sensor_type FROM sensors ORDER BY sensor_type"),
+                         [["qmp6988"], ["scd4x"], ["sgp30"], ["sht3x"]])
+        stored = sql("SELECT sensor_type,temp_c100,humidity_rh100,co2_ppm,pressure_pa,"
+                     "tvoc_ppb,eco2_ppm,error_flags FROM sensor_readings ORDER BY sensor_type")
+        self.assertEqual(stored, [
+            ["qmp6988", str(row["qmp6988_temp_c100"]), "NULL", "NULL",
+             str(row["qmp6988_pressure_pa"]), "NULL", "NULL", "0"],
+            ["scd4x", str(row["scd40_temp_c100"]), str(row["scd40_humidity_rh100"]),
+             str(row["scd40_co2_ppm"]), "NULL", "NULL", "NULL", "0"],
+            ["sgp30", "NULL", "NULL", "NULL", "NULL",
+             str(row["sgp30_tvoc_ppb"]), str(row["sgp30_eco2_ppm"]), "0"],
+            ["sht3x", str(row["sht3x_temp_c100"]), str(row["sht3x_humidity_rh100"]),
+             "NULL", "NULL", "NULL", "NULL", "0"],
+        ])
+        # 互換ビューは旧列構成で、保存値と UTC の測定時刻をそのまま返す。
+        expected = {k: v for k, v in row.items() if "_raw_" not in k}
         columns = [r[0] for r in sql("SHOW COLUMNS FROM readings")]
-        expected = {k: v for k, v in self.row.items() if "_raw_" not in k}
         self.assertCountEqual(columns, ["device_id", *expected])
-        self.assertEqual([r[4] for r in sql("SHOW INDEX FROM readings")], ["device_id", "measured_at"])
         expected["device_id"] = 1
         names = ["UNIX_TIMESTAMP(measured_at)" if c == "measured_at" else c for c in expected]
         self.assertEqual(sql("SELECT " + ",".join(names) + " FROM readings"), [list(map(str, expected.values()))])
@@ -215,9 +232,10 @@ class Integration(unittest.TestCase):
     def test_mapping_conflict(self):
         """端末名またはIDが既存行と食い違えば500、書き込みなし"""
         for id_, name in [(1, "other"), (8, DEVICE)]:
-            sql(f"DELETE FROM devices; INSERT INTO devices VALUES ({id_},'{name}',NULL)")
+            sql(f"DELETE FROM devices; INSERT INTO devices (device_id,name,last_received_at)"
+                f" VALUES ({id_},'{name}',NULL)")
             self.post(500)
-            self.assertEqual(sql("SELECT * FROM devices"), [[str(id_), name, "NULL"]])
+            self.assertEqual(sql("SELECT * FROM devices"), [[str(id_), name, "NULL", "NULL", "NULL"]])
             self.assertEqual(sql("SELECT * FROM readings"), [])
 
     def test_unverified_authorization(self):
@@ -249,7 +267,7 @@ class Integration(unittest.TestCase):
         before = int(time.time())
         self.post()
         self.post(row=dict(self.row, measured_at=self.row["measured_at"] - 10, sht3x_temp_c100=350))
-        sql("INSERT INTO devices VALUES (9,'another',NULL)")
+        sql("INSERT INTO devices (device_id,name) VALUES (9,'another')")
         result = self.data()
         self.assertEqual(result["device"], DEVICE)
         self.assertEqual(result["timezone"], "UTC")
@@ -264,10 +282,12 @@ class Integration(unittest.TestCase):
         values = []
         for offset, temp in [(0, 100), (10, 301), (20, None), (step, None),
                              (3 * step, 500), (-(days * 86400), 900)]:
-            pair = "NULL,NULL,31" if temp is None else f"{temp},5000,30"
-            values.append(f"(1,FROM_UNIXTIME({base + offset}),{pair})")
-        sql("INSERT INTO devices VALUES (1,'example-device',NULL);"
-            "INSERT INTO readings (device_id,measured_at,sht3x_temp_c100,sht3x_humidity_rh100,error_flags)"
+            # 欠測行は sht3x の失敗ビットだけを立てる。他センサーは値なしでよい。
+            pair = "NULL,NULL,1" if temp is None else f"{temp},5000,0"
+            values.append(f"(1,'sht3x',FROM_UNIXTIME({base + offset}),{pair})")
+        sql("INSERT INTO devices (device_id,name) VALUES (1,'example-device');"
+            "INSERT INTO sensors (device_id,sensor_type) VALUES (1,'sht3x');"
+            "INSERT INTO sensor_readings (device_id,sensor_type,measured_at,temp_c100,humidity_rh100,error_flags)"
             " VALUES " + ",".join(values))
         result = self.data("?period=" + period)
         self.assertEqual(result["step"], step)
@@ -310,7 +330,7 @@ class ApacheDeployment(unittest.TestCase):
         load_schema()
 
     def setUp(self):
-        sql("DELETE FROM readings; DELETE FROM devices;")
+        sql("DELETE FROM sensor_readings; DELETE FROM sensors; DELETE FROM devices;")
         self.row = sample()
 
     def apache(self, path, expected, body=None, headers=None):
