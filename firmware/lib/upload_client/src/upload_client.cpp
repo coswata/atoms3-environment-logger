@@ -220,11 +220,16 @@ bool probeReachable(const Config &config) {
     return !result.connectFailed && result.status != 0;
 }
 
-bool send(const Config &config, readings::Sample (*latest)()) {
-    if (!synced && !timeset(config, true)) return false;
+namespace {
+// 測定1件を送る共通処理。restamp が真なら、時刻合わせの直後と 401 の
+// 補正後に measuredAt を現在の時刻で作り直す（現在分の送信）。偽なら
+// measuredAt は固定する（バッファ済みレコードの再送）。
+SendOutcome post(const Config &config, const readings::Sample &sample,
+                 int64_t &measuredAt, bool restamp) {
+    if (!synced && !timeset(config, true)) return SendOutcome::Failed;
+    if (restamp) measuredAt = time(nullptr);
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const auto sample = latest();
-        const auto body = sample.json(time(nullptr));
+        const auto body = sample.json(measuredAt);
         const auto result = requestHttp(config, body);
         if (failures.needsSync(result.connectFailed)) synced = false;
         const time_t beforeApply = time(nullptr);
@@ -239,17 +244,33 @@ bool send(const Config &config, readings::Sample (*latest)()) {
         using time_sync::RetryDecision;
         switch (time_sync::decideRetry(result.status, attempt, applied)) {
         case RetryDecision::NoRetry:
-            return result.status == 200;
+            if (result.status == 200) return SendOutcome::Sent;
+            if (result.status == 400 || result.status == 409) return SendOutcome::Rejected;
+            return SendOutcome::Failed;
         case RetryDecision::StopAndUnsync:
             synced = false;
-            return false;
+            return SendOutcome::Failed;
         case RetryDecision::RetryAfterTimeset:
-            if (!timeset(config, false)) return false;
+            if (!timeset(config, false)) return SendOutcome::Failed;
+            if (restamp) measuredAt = time(nullptr);
             break;
         case RetryDecision::RetryAfterDate:
+            if (restamp) measuredAt = time(nullptr);
             break;
         }
     }
-    return false;
+    return SendOutcome::Failed;
+}
+} // namespace
+
+SendOutcome sendCurrent(const Config &config, const readings::Sample &sample,
+                        int64_t &measuredAtOut) {
+    measuredAtOut = time(nullptr);
+    return post(config, sample, measuredAtOut, true);
+}
+
+SendOutcome sendRecord(const Config &config, const readings::Sample &sample,
+                       int64_t measuredAt) {
+    return post(config, sample, measuredAt, false);
 }
 }

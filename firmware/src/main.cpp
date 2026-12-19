@@ -8,6 +8,8 @@
 #include <device_config.hpp>
 #include <display_color.hpp>
 #include <failure_log.hpp>
+#include <send_buffer.hpp>
+#include <esp_heap_caps.h>
 #include <reboot_guard.hpp>
 #include <time.h>
 #include <wifi_escape.hpp>
@@ -22,8 +24,9 @@ constexpr uint32_t sendIntervalMs = 10000;
 constexpr uint32_t displayIntervalMs = 2000;
 // 初版を 1.0.0 とし、接続系ログの追加で 1.1.0、復旧の見張り
 // （Wi-Fi 脱出と I2C 再起動への格上げ）の追加で 1.2.0、
-// PMK キャッシュの無効化で 1.2.1。
-constexpr char kFirmwareVersion[] = "1.2.1";
+// PMK キャッシュの無効化で 1.2.1、送信失敗時の SRAM バッファ
+// 保持と再送の追加で 1.3.0。
+constexpr char kFirmwareVersion[] = "1.3.0";
 
 device_config::Config config;
 wifi_manager::WifiManager wifi;
@@ -139,22 +142,68 @@ void performLineReview() {
 
 void uploadTask(void *) {
     upload_client::FailureLog failureLog;
+    // 送信失敗時の保持用リングバッファ（SRAM）。起動後の空きヒープを
+    // 実測し、余裕がある場合だけ 128KB へ広げる。取れなければ 64KB、
+    // それも取れなければ保持なし（従来どおり欠測）で動く。
+    const size_t freeHeap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const size_t largestBlock =
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t bufferBytes = 64 * 1024;
+    if (freeHeap >= 320 * 1024 && largestBlock >= 192 * 1024) bufferBytes = 128 * 1024;
+    auto *storage = static_cast<upload_client::BufferedRecord *>(
+        heap_caps_malloc(bufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!storage && bufferBytes > 64 * 1024) {
+        bufferBytes = 64 * 1024;
+        storage = static_cast<upload_client::BufferedRecord *>(
+            heap_caps_malloc(bufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+    upload_client::SendBuffer sendBuffer(
+        storage, storage ? bufferBytes / sizeof(upload_client::BufferedRecord) : 0);
+    const unsigned bufferTenthsHours =
+        static_cast<unsigned>(sendBuffer.capacity()) * sendIntervalMs / 360000;
+    Serial.printf("[バッファ] 空きヒープ=%u 最大ブロック=%u 容量=%u件（約%u.%u時間分）\n",
+                  static_cast<unsigned>(freeHeap), static_cast<unsigned>(largestBlock),
+                  static_cast<unsigned>(sendBuffer.capacity()),
+                  bufferTenthsHours / 10, bufferTenthsHours % 10);
     uint32_t next = millis() + sendIntervalMs;
+    uint32_t lastResendMs = 0;
+    uint32_t resendWaitUntilMs = 0;
     for (;;) {
-        if (static_cast<int32_t>(millis() - next) >= 0) {
+        const uint32_t nowMs = millis();
+        if (static_cast<int32_t>(nowMs - next) >= 0) {
+            const auto sample = sensors::latest();
+            int64_t measuredAt = time(nullptr);
             bool sent = false;
+            bool rejected = false;
             if (WiFi.status() == WL_CONNECTED) {
                 // 送信の最中は Wi-Fi の再接続を始めない。
                 wifi.setSendActive(true);
-                sent = upload_client::send(config, sensors::latest);
+                const auto outcome = upload_client::sendCurrent(config, sample, measuredAt);
                 wifi.setSendActive(false);
+                sent = outcome == upload_client::SendOutcome::Sent;
+                rejected = outcome == upload_client::SendOutcome::Rejected;
             }
             if (sent) {
                 const unsigned ended = failureLog.noteSuccess();
                 escapeTracker.noteSuccess();
                 if (ended)
                     Serial.printf("[送信] 復帰しました（連続失敗 %u 回で終了）\n", ended);
+                const unsigned dropped = sendBuffer.takeDropped();
+                if (dropped)
+                    Serial.printf("[バッファ] 捨てた測定 %u 件（累計 %u 件）\n",
+                                  dropped, sendBuffer.droppedTotal());
             } else {
+                if (rejected) {
+                    // サーバーが恒常的に拒否した測定は、保持しても送れない。
+                    sendBuffer.noteDiscarded();
+                    Serial.println("[送信] サーバーに拒否されたため破棄しました");
+                } else if (measuredAt >= BUILD_EPOCH_SECONDS) {
+                    // 時刻が妥当な測定だけ保持する。同期前の時刻では
+                    // サーバーに受け付けられないため保持しない。
+                    sendBuffer.push(upload_client::packRecord(sample, measuredAt));
+                    Serial.printf("[バッファ] 送信失敗のため保持しました（保持中 %u 件）\n",
+                                  static_cast<unsigned>(sendBuffer.size()));
+                }
                 const bool wasConnected = WiFi.status() == WL_CONNECTED;
                 const bool dump = failureLog.noteFailure(millis());
                 Serial.printf("[送信] 失敗しました（連続 %u 回）",
@@ -168,6 +217,37 @@ void uploadTask(void *) {
             }
             // 処理中に過ぎた周期は欠測とし、まとめて送らない。
             do { next += sendIntervalMs; } while (static_cast<int32_t>(millis() - next) >= 0);
+        }
+        // 滞留分の再送。現在分の送信を優先し、1秒に1件まで。一時的な
+        // 失敗では少し間を空け、恒常的な拒否と期限切れは破棄して進む。
+        if (!sendBuffer.empty() && WiFi.status() == WL_CONNECTED
+            && static_cast<int32_t>(nowMs - resendWaitUntilMs) >= 0
+            && nowMs - lastResendMs >= 1000) {
+            lastResendMs = nowMs;
+            const auto head = *sendBuffer.peek();
+            if (upload_client::resendExpired(head, time(nullptr))) {
+                sendBuffer.pop();
+                sendBuffer.noteDiscarded();
+                Serial.printf("[バッファ] 古すぎるため破棄しました（保持中 %u 件）\n",
+                              static_cast<unsigned>(sendBuffer.size()));
+            } else {
+                wifi.setSendActive(true);
+                const auto outcome = upload_client::sendRecord(
+                    config, upload_client::unpackSample(head), head.measuredAt);
+                wifi.setSendActive(false);
+                if (outcome == upload_client::SendOutcome::Sent) {
+                    sendBuffer.pop();
+                    Serial.printf("[バッファ] 再送しました（保持中 %u 件）\n",
+                                  static_cast<unsigned>(sendBuffer.size()));
+                } else if (outcome == upload_client::SendOutcome::Rejected) {
+                    sendBuffer.pop();
+                    sendBuffer.noteDiscarded();
+                    Serial.printf("[バッファ] サーバーに拒否されたため破棄しました（保持中 %u 件）\n",
+                                  static_cast<unsigned>(sendBuffer.size()));
+                } else {
+                    resendWaitUntilMs = nowMs + 10000;
+                }
+            }
         }
         delay(10);
     }

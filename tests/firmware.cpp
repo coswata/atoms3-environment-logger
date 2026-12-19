@@ -7,6 +7,7 @@
 #include "readings.hpp"
 #include "reboot_guard.hpp"
 #include "response_deadline.hpp"
+#include "send_buffer.hpp"
 #include "time_sync.hpp"
 #include "upload_auth.hpp"
 #include "wifi_escape.hpp"
@@ -269,5 +270,74 @@ int main() {
         assert(!escalation.noteAttempt());
         assert(!escalation.noteAttempt());
         assert(escalation.noteAttempt());
+    }
+    // 送信バッファ: 詰めて戻すと本文が一致し、古い順に保持する。
+    {
+        using namespace upload_client;
+        const auto packed = packRecord(complete, 1800000000);
+        assert(packed.measuredAt == 1800000000u);
+        assert(unpackSample(packed).json(1800000000) == complete.json(1800000000));
+        assert(unpackSample(packed).flags() == complete.flags());
+        // 全欠測でも往復する。
+        const Sample emptySample;
+        assert(unpackSample(packRecord(emptySample, 1800000000)).json(1800000000)
+               == emptySample.json(1800000000));
+        // raw の片側欠測と、欠測と紛らわしい範囲端の値（65535）を保持する。
+        Sample edge = complete;
+        edge.raw.first = 65535;
+        edge.raw.second = missing;
+        const auto edgePacked = packRecord(edge, 1800000100);
+        assert(unpackSample(edgePacked).json(1800000100) == edge.json(1800000100));
+        Sample edge2 = complete;
+        edge2.sht.set(0, -4000, 10000);
+        edge2.qmp.set(0, 8500, 110000);
+        edge2.scd.set(0, -4000, 0, 40000);
+        edge2.iaq.set(0, 60000, 60000);
+        assert(unpackSample(packRecord(edge2, 1800000200)).json(1800000200)
+               == edge2.json(1800000200));
+        // グループ単位の欠測は他のグループへ漏れない。
+        Sample partial = complete;
+        partial.qmp.clear();
+        const auto partialPacked = packRecord(partial, 1800000300);
+        assert(unpackSample(partialPacked).json(1800000300) == partial.json(1800000300));
+        assert(unpackSample(partialPacked).flags() == 2);
+
+        // リング: 順序、巻き戻し、満杯時は最古を捨てて数える。
+        BufferedRecord items[3];
+        SendBuffer buffer(items, 3);
+        assert(buffer.empty() && buffer.peek() == nullptr);
+        buffer.push(packRecord(complete, 1000));
+        buffer.push(packRecord(complete, 1010));
+        buffer.push(packRecord(complete, 1020));
+        assert(buffer.size() == 3 && buffer.peek()->measuredAt == 1000u);
+        buffer.push(packRecord(complete, 1030));
+        assert(buffer.size() == 3 && buffer.peek()->measuredAt == 1010u);
+        assert(buffer.takeDropped() == 1 && buffer.takeDropped() == 0);
+        assert(buffer.droppedTotal() == 1);
+        buffer.pop();
+        assert(buffer.peek()->measuredAt == 1020u);
+        buffer.push(packRecord(complete, 1040));
+        assert(buffer.size() == 3 && buffer.peek()->measuredAt == 1020u);
+        buffer.pop();
+        buffer.pop();
+        assert(buffer.peek()->measuredAt == 1040u);
+        buffer.pop();
+        assert(buffer.empty());
+        buffer.pop(); // 空でも安全
+        buffer.noteDiscarded();
+        assert(buffer.takeDropped() == 1 && buffer.droppedTotal() == 2);
+        // 容量 0 では保持せず、追加分も捨て件数に入る。
+        SendBuffer none(nullptr, 0);
+        none.push(packRecord(complete, 2000));
+        assert(none.empty() && none.peek() == nullptr);
+        assert(none.takeDropped() == 1);
+
+        // 再送の期限: ±540秒以内だけ送る。
+        const auto rec = packRecord(complete, 1800000000);
+        assert(!resendExpired(rec, 1800000000));
+        assert(!resendExpired(rec, 1800000000 + kMaxResendAgeSec));
+        assert(resendExpired(rec, 1800000000 + kMaxResendAgeSec + 1));
+        assert(!resendExpired(rec, 1800000000 - kMaxResendAgeSec));
+        assert(resendExpired(rec, 1800000000 - kMaxResendAgeSec - 1));
     }
 }
