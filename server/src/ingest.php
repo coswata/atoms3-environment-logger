@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 const BODY_LIMIT = 4096;
 // 測定時刻の受け付け範囲（サーバー時刻との差、秒）。変えるときはこの1か所だけを変える。
-const MEASURED_AT_TOLERANCE_SECONDS = 600;
+const MEASURED_AT_TOLERANCE_SECONDS = 21600;
 const SIGNED_HEADERS = [
     'device' => ['X-Device-Id', DEVICE_NAME],
     'timestamp' => ['X-Request-Timestamp', '/\A(?:0|[1-9][0-9]{0,11})\z/'],

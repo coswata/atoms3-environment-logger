@@ -85,10 +85,10 @@ namespace upload_client
     }
 
     // サーバーが受け付ける measured_at の範囲（docs/api.md: サーバー
-    // 時刻との差が ±600秒）に余裕を持たせた再送の上限。これより古い
-    // （または未来の）レコードは送っても 400 で拒否されるため、再送
-    // せずに破棄して滞留を解消する。
-    constexpr int64_t kMaxResendAgeSec = 540;
+    // 時刻との差が ±21600秒＝6時間）に余裕を持たせた再送の上限。
+    // これより古い（または未来の）レコードは送っても 400 で拒否
+    // されるため、再送せずに破棄して滞留を解消する。
+    constexpr int64_t kMaxResendAgeSec = 21000;
     inline bool resendExpired(const BufferedRecord &record, int64_t now)
     {
         const int64_t at = record.measuredAt;

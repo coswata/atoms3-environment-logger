@@ -332,7 +332,8 @@ int main() {
         assert(none.empty() && none.peek() == nullptr);
         assert(none.takeDropped() == 1);
 
-        // 再送の期限: ±540秒以内だけ送る。
+        // 再送の期限: ±21000秒以内だけ送る（サーバー範囲 ±21600秒の内側）。
+        assert(kMaxResendAgeSec == 21000);
         const auto rec = packRecord(complete, 1800000000);
         assert(!resendExpired(rec, 1800000000));
         assert(!resendExpired(rec, 1800000000 + kMaxResendAgeSec));

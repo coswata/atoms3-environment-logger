@@ -25,8 +25,9 @@ constexpr uint32_t displayIntervalMs = 2000;
 // 初版を 1.0.0 とし、接続系ログの追加で 1.1.0、復旧の見張り
 // （Wi-Fi 脱出と I2C 再起動への格上げ）の追加で 1.2.0、
 // PMK キャッシュの無効化で 1.2.1、送信失敗時の SRAM バッファ
-// 保持と再送の追加で 1.3.0。
-constexpr char kFirmwareVersion[] = "1.3.0";
+// 保持と再送の追加で 1.3.0、測定時刻の受け付け範囲の拡大
+// （±600秒→±21600秒）に合わせた再送期限の見直しで 1.3.1。
+constexpr char kFirmwareVersion[] = "1.3.1";
 
 device_config::Config config;
 wifi_manager::WifiManager wifi;

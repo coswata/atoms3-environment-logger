@@ -176,7 +176,7 @@ class Integration(unittest.TestCase):
     def test_invalid_values(self):
         """整数型、上下限、測定時刻と予約ビット"""
         for name, cases in {
-            "measured_at": [None, int(time.time()) - 620, int(time.time()) + 620],
+            "measured_at": [None, int(time.time()) - 86400, int(time.time()) + 86400],
             "sht3x_temp_c100": ["20", 20.0, True, -4001, 8501],
             "scd40_humidity_rh100": [-1, 10001], "scd40_co2_ppm": [-1, 40001],
             "qmp6988_pressure_pa": [29999, 110001], "sgp30_tvoc_ppb": [-1, 60001],
@@ -194,6 +194,13 @@ class Integration(unittest.TestCase):
                            scd40_co2_ppm=40000, qmp6988_pressure_pa=110000, sgp30_tvoc_ppb=60000,
                            sgp30_eco2_ppm=60000, sgp30_raw_h2=65535, sgp30_raw_ethanol=0),
                   timestamp=int(time.time()) + 290)
+
+    def test_measured_at_window(self):
+        """数時間前の測定は受理し、24時間前後は拒否する（バッファ再送の受け付け範囲）"""
+        self.post(row=dict(self.row, measured_at=int(time.time()) - 3 * 3600))
+        self.assertEqual(sql("SELECT COUNT(*) FROM readings"), [["1"]])
+        self.post(400, row=dict(self.row, measured_at=int(time.time()) - 24 * 3600))
+        self.post(400, row=dict(self.row, measured_at=int(time.time()) + 24 * 3600))
 
     def test_structure(self):
         """全項目必須、未知・重複・配列・不正JSON・サイズ超過・別形式を拒否"""
