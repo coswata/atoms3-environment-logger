@@ -26,9 +26,12 @@ constexpr uint32_t displayIntervalMs = 2000;
 // （Wi-Fi 脱出と I2C 再起動への格上げ）の追加で 1.2.0、
 // PMK キャッシュの無効化で 1.2.1、送信失敗時の SRAM バッファ
 // 保持と再送の追加で 1.3.0、測定時刻の受け付け範囲の拡大
-// （±600秒→±21600秒）に合わせた再送期限の見直しで 1.3.1。
-constexpr char kFirmwareVersion[] = "1.3.1";
+// （±600秒→±21600秒）に合わせた再送期限の見直しで 1.3.1、
+// 起動イベントの記録と、SGP30 ベースラインのサーバー保存・
+// 復元の追加で 1.4.0。
+constexpr char kFirmwareVersion[] = "1.4.0";
 
+int bootResetReason = 0;
 device_config::Config config;
 wifi_manager::WifiManager wifi;
 wifi_manager::SendFailureTracker escapeTracker;
@@ -48,6 +51,12 @@ const char *resetReasonText(esp_reset_reason_t reason) {
     case ESP_RST_DEEPSLEEP: return "ディープスリープ復帰";
     case ESP_RST_BROWNOUT: return "電圧低下";
     case ESP_RST_SDIO: return "SDIO";
+#ifdef ESP_RST_USB
+    case ESP_RST_USB: return "USBリセット";
+#endif
+#ifdef ESP_RST_JTAG
+    case ESP_RST_JTAG: return "JTAGリセット";
+#endif
     default: return "不明";
     }
 }
@@ -169,6 +178,20 @@ void uploadTask(void *) {
     uint32_t next = millis() + sendIntervalMs;
     uint32_t lastResendMs = 0;
     uint32_t resendWaitUntilMs = 0;
+    // 起動イベント: 送れるまで30秒間隔で試し、成功か恒常的な拒否で終える。
+    bool bootEventDone = false;
+    uint32_t nextBootEventMs = 0;
+    // SGP30 ベースラインの復元: 起動後にサーバーから取得して適用する。
+    // 取得できない場合は復元なしで通常どおり動き、測定送信は妨げない。
+    int baselineRestorePhase = 0; // 0=取得前、1=適用待ち、2=完了
+    uint16_t restoreEco2 = 0, restoreTvoc = 0;
+    uint32_t nextBaselineRestoreMs = 0;
+    uint32_t restoreRequestedMs = 0;
+    // SGP30 ベースラインの送信: 初回は起動から約15分後、その後は
+    // 1時間ごとに現在値を送る。保存するかはサーバー側が判定する。
+    uint32_t nextBaselineSendMs = millis() + 15 * 60 * 1000;
+    bool baselineReadPending = false;
+    uint32_t baselineReadSinceMs = 0;
     for (;;) {
         const uint32_t nowMs = millis();
         if (static_cast<int32_t>(nowMs - next) >= 0) {
@@ -218,6 +241,91 @@ void uploadTask(void *) {
             }
             // 処理中に過ぎた周期は欠測とし、まとめて送らない。
             do { next += sendIntervalMs; } while (static_cast<int32_t>(millis() - next) >= 0);
+        }
+        // 起動イベント。現在分の送信の合間に1回だけ送る。
+        if (!bootEventDone && WiFi.status() == WL_CONNECTED
+            && static_cast<int32_t>(nowMs - nextBootEventMs) >= 0) {
+            wifi.setSendActive(true);
+            const auto outcome = upload_client::sendBootEvent(
+                config, bootResetReason,
+                resetReasonText(static_cast<esp_reset_reason_t>(bootResetReason)),
+                kFirmwareVersion);
+            wifi.setSendActive(false);
+            if (outcome == upload_client::SendOutcome::Sent) {
+                bootEventDone = true;
+                Serial.println("[起動] 起動イベントを送信しました");
+            } else if (outcome == upload_client::SendOutcome::Rejected) {
+                bootEventDone = true;
+                Serial.println("[起動] 起動イベントがサーバーに拒否されたため送信を終えます");
+            } else {
+                nextBootEventMs = nowMs + 30000;
+            }
+        }
+        // SGP30 ベースラインの復元（取得→適用の2段階）。
+        if (baselineRestorePhase != 2 && WiFi.status() == WL_CONNECTED
+            && static_cast<int32_t>(nowMs - nextBaselineRestoreMs) >= 0) {
+            if (baselineRestorePhase == 0) {
+                uint16_t eco2 = 0, tvoc = 0;
+                int64_t savedAt = 0;
+                wifi.setSendActive(true);
+                const auto fetched = upload_client::fetchBaseline(config, eco2, tvoc, savedAt);
+                wifi.setSendActive(false);
+                if (fetched == upload_client::BaselineFetch::Got) {
+                    restoreEco2 = eco2;
+                    restoreTvoc = tvoc;
+                    sensors::requestBaselineRestore(eco2, tvoc);
+                    restoreRequestedMs = nowMs;
+                    baselineRestorePhase = 1;
+                    Serial.printf("[SGP30] 保存済みベースラインを取得しました（保存時刻=%lld）\n",
+                                  static_cast<long long>(savedAt));
+                } else if (fetched == upload_client::BaselineFetch::None) {
+                    baselineRestorePhase = 2;
+                    Serial.println("[SGP30] 保存済みベースラインはありませんでした");
+                } else {
+                    nextBaselineRestoreMs = nowMs + 30000;
+                }
+            } else if (sensors::baselineRestoreState() == 2) {
+                baselineRestorePhase = 2;
+                Serial.println("[SGP30] ベースラインを復元しました");
+            } else if (sensors::baselineRestoreState() == 3
+                       || nowMs - restoreRequestedMs >= 60000) {
+                // 適用できなかった・応答が無かったら、少し置いて要求し直す。
+                sensors::requestBaselineRestore(restoreEco2, restoreTvoc);
+                restoreRequestedMs = nowMs;
+                nextBaselineRestoreMs = nowMs + 30000;
+            }
+        }
+        // SGP30 ベースラインの送信。センサー側へ現在値の読み取りを頼み、
+        // 返ってきたらサーバーへ送る（保存の判定はサーバー側）。
+        if (!baselineReadPending && WiFi.status() == WL_CONNECTED
+            && static_cast<int32_t>(nowMs - nextBaselineSendMs) >= 0) {
+            sensors::requestBaselineRead();
+            baselineReadPending = true;
+            baselineReadSinceMs = nowMs;
+        }
+        if (baselineReadPending) {
+            uint16_t eco2 = 0, tvoc = 0;
+            const int got = sensors::takeBaselineRead(eco2, tvoc);
+            if (got > 0) {
+                baselineReadPending = false;
+                bool stored = false;
+                wifi.setSendActive(true);
+                const auto outcome = upload_client::sendBaseline(config, eco2, tvoc, stored);
+                wifi.setSendActive(false);
+                if (outcome == upload_client::SendOutcome::Sent) {
+                    Serial.printf("[SGP30] ベースラインを送信しました（サーバー保存=%s）\n",
+                                  stored ? "あり" : "なし（変化が小さい）");
+                    nextBaselineSendMs = nowMs + 3600 * 1000;
+                } else if (outcome == upload_client::SendOutcome::Rejected) {
+                    nextBaselineSendMs = nowMs + 3600 * 1000;
+                } else {
+                    nextBaselineSendMs = nowMs + 60000;
+                }
+            } else if (got < 0 || nowMs - baselineReadSinceMs >= 10000) {
+                // 現在値が取れなかったら、この回は見送る。
+                baselineReadPending = false;
+                nextBaselineSendMs = nowMs + 60000;
+            }
         }
         // 滞留分の再送。現在分の送信を優先し、1秒に1件まで。一時的な
         // 失敗では少し間を空け、恒常的な拒否と期限切れは破棄して進む。
@@ -311,6 +419,7 @@ void display(bool online) {
 void setup() {
     Serial.begin(115200);
     const esp_reset_reason_t reason = esp_reset_reason();
+    bootResetReason = static_cast<int>(reason);
     Serial.printf("[起動] ファームウェア %s リセット理由=%d（%s）\n",
                   kFirmwareVersion, static_cast<int>(reason), resetReasonText(reason));
     auto cfg = M5.config();

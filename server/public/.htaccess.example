@@ -9,3 +9,9 @@ Require valid-user
 <Files "readings.php">
     Require all granted
 </Files>
+<Files "events.php">
+    Require all granted
+</Files>
+<Files "baseline.php">
+    Require all granted
+</Files>

@@ -37,6 +37,30 @@ CREATE TABLE sensor_readings (
     FOREIGN KEY (device_id, sensor_type) REFERENCES sensors (device_id, sensor_type)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+-- SGP30 ベースラインの最新値（端末・センサーごとに1件だけ保持する）。
+-- 保存の判定（変化が大きいときだけ更新）と配布の期限（7日）は
+-- server/src/database.php と ingest.php が担う。
+CREATE TABLE sensor_baselines (
+    device_id SMALLINT UNSIGNED NOT NULL,
+    sensor_type VARCHAR(32) NOT NULL,
+    eco2_code SMALLINT UNSIGNED NOT NULL,
+    tvoc_code SMALLINT UNSIGNED NOT NULL,
+    saved_at DATETIME(0) NOT NULL,
+    PRIMARY KEY (device_id, sensor_type),
+    FOREIGN KEY (device_id, sensor_type) REFERENCES sensors (device_id, sensor_type)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 端末イベント（起動など）。測定とは別表にし、補足情報は detail の JSON に持つ。
+-- 種別ごとの detail の形は server/src/ingest.php の検証が正本。
+CREATE TABLE events (
+    device_id SMALLINT UNSIGNED NOT NULL,
+    occurred_at DATETIME(0) NOT NULL,
+    event_type VARCHAR(32) NOT NULL,
+    detail JSON NULL,
+    PRIMARY KEY (device_id, occurred_at, event_type),
+    FOREIGN KEY (device_id) REFERENCES devices (device_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 -- 互換ビュー: 旧 readings と同じ列構成・同じ値を返す。
 CREATE VIEW readings AS
 SELECT

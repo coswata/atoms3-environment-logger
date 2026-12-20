@@ -51,6 +51,20 @@ struct Device {
     }
 } shtState, qmpState, scdState, sgpState;
 
+// SGP30 ベースラインの受け渡し（lock で保護）。適用と読み取りの I2C
+// 操作は sensors タスクの serviceBaseline だけが行う。held は適用に
+// 成功した値で、バス復帰で SGP30 が再初期化されたら再適用する。
+struct BaselineBox {
+    bool restoreRequested = false;
+    uint16_t restoreEco2 = 0, restoreTvoc = 0;
+    int restoreState = 0;
+    bool heldValid = false, applied = false;
+    uint16_t heldEco2 = 0, heldTvoc = 0;
+    bool readWanted = false, readReady = false, readOk = false;
+    uint16_t readEco2 = 0, readTvoc = 0;
+} baselineBox;
+uint32_t baselineApplyTriedMs = 0;
+
 // SCD4X の停止待ちの状態。バス復帰時に measureScd の外から戻すため外に置く。
 bool scdStopping = false, scdAddressed = false;
 uint32_t scdStarted = 0;
@@ -89,6 +103,9 @@ void recoverBus() {
     qmpState.reset();
     scdState.reset();
     sgpState.reset();
+    portENTER_CRITICAL(&lock);
+    baselineBox.applied = false;
+    portEXIT_CRITICAL(&lock);
     scdStopping = scdAddressed = false;
     Serial.println("I2C バス復帰を試行しました");
 }
@@ -221,6 +238,94 @@ void measureGas() {
         sgp.begin(&Wire, false);
     }
 }
+// ベースラインの適用と読み取り。SGP30 が有効なときにだけ I2C を触る。
+// 適用は失敗しても5秒に1回までの再試行に留める。
+void serviceBaseline() {
+    bool want = false, fromRequest = false;
+    uint16_t eco2 = 0, tvoc = 0;
+    portENTER_CRITICAL(&lock);
+    if (baselineBox.restoreRequested) {
+        want = fromRequest = true;
+        eco2 = baselineBox.restoreEco2;
+        tvoc = baselineBox.restoreTvoc;
+    } else if (baselineBox.heldValid && !baselineBox.applied) {
+        want = true;
+        eco2 = baselineBox.heldEco2;
+        tvoc = baselineBox.heldTvoc;
+    }
+    const bool readWanted = baselineBox.readWanted;
+    portEXIT_CRITICAL(&lock);
+    if (want && sgpState.active && millis() - baselineApplyTriedMs >= 5000) {
+        baselineApplyTriedMs = millis();
+        const bool ok = sgp.setIAQBaseline(eco2, tvoc);
+        portENTER_CRITICAL(&lock);
+        if (ok) {
+            baselineBox.heldValid = true;
+            baselineBox.heldEco2 = eco2;
+            baselineBox.heldTvoc = tvoc;
+            baselineBox.applied = true;
+            if (fromRequest) {
+                baselineBox.restoreRequested = false;
+                baselineBox.restoreState = 2;
+            }
+        } else if (fromRequest) {
+            baselineBox.restoreRequested = false;
+            baselineBox.restoreState = 3;
+        }
+        portEXIT_CRITICAL(&lock);
+        if (ok) Serial.println("[SGP30] ベースラインを適用しました");
+    }
+    if (readWanted && sgpState.active) {
+        uint16_t e = 0, t = 0;
+        const bool ok = sgp.getIAQBaseline(&e, &t);
+        portENTER_CRITICAL(&lock);
+        baselineBox.readWanted = false;
+        baselineBox.readOk = ok;
+        if (ok) {
+            baselineBox.readEco2 = e;
+            baselineBox.readTvoc = t;
+        }
+        baselineBox.readReady = true;
+        portEXIT_CRITICAL(&lock);
+    }
+}
+}
+
+void requestBaselineRestore(uint16_t eco2Code, uint16_t tvocCode) {
+    portENTER_CRITICAL(&lock);
+    baselineBox.restoreRequested = true;
+    baselineBox.restoreEco2 = eco2Code;
+    baselineBox.restoreTvoc = tvocCode;
+    baselineBox.restoreState = 1;
+    portEXIT_CRITICAL(&lock);
+}
+
+int baselineRestoreState() {
+    portENTER_CRITICAL(&lock);
+    const int state = baselineBox.restoreState;
+    portEXIT_CRITICAL(&lock);
+    return state;
+}
+
+void requestBaselineRead() {
+    portENTER_CRITICAL(&lock);
+    baselineBox.readWanted = true;
+    baselineBox.readReady = false;
+    portEXIT_CRITICAL(&lock);
+}
+
+int takeBaselineRead(uint16_t &eco2Code, uint16_t &tvocCode) {
+    portENTER_CRITICAL(&lock);
+    if (!baselineBox.readReady) {
+        portEXIT_CRITICAL(&lock);
+        return 0;
+    }
+    baselineBox.readReady = false;
+    const bool ok = baselineBox.readOk;
+    eco2Code = baselineBox.readEco2;
+    tvocCode = baselineBox.readTvoc;
+    portEXIT_CRITICAL(&lock);
+    return ok ? 1 : -1;
 }
 
 readings::Sample latest() {
@@ -242,6 +347,7 @@ void run(void *) {
         }
         next += 1000;
         measureGas();
+        serviceBaseline();
         measureScd();
         if (envDue) measureEnv();
         envDue = !envDue;

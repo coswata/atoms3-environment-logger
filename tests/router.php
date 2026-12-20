@@ -9,7 +9,7 @@ if (($_SERVER['PHP_AUTH_USER'] ?? '') === 'viewer'
 // 未検証でも PHP_AUTH_USER は残る構成を再現する。
 unset($_SERVER['PHP_AUTH_PW']);
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
-if (in_array($path, ['/readings.php', '/index.php', '/data.php'], true)) {
+if (in_array($path, ['/readings.php', '/events.php', '/baseline.php', '/index.php', '/data.php'], true)) {
     require dirname(__DIR__) . '/server/public' . $path;
     return true;
 }

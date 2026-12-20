@@ -32,23 +32,23 @@ function requestBody(): string
 // 認証の早い失敗でも、本物の署名検証と同じ形の HMAC を1回計算してから
 // 401 を返す。失敗理由を応答時間から推測しにくくするためのもので、
 // 処理経路の差（DB アクセスは認証成功後だけ等）まで無くなるわけではない。
-function burnHmac(string $body, array $values): void
+function burnHmac(string $body, array $values, string $resource = 'readings'): void
 {
     $canonical = implode("\n", [
-        'environment-readings-v1', 'POST', 'readings', $values['device'] ?? '',
+        'environment-' . $resource . '-v1', 'POST', $resource, $values['device'] ?? '',
         $values['timestamp'] ?? '', $values['nonce'] ?? '', strlen($body), hash('sha256', $body),
     ]) . "\n";
     $mac = hash_hmac('sha256', $canonical, hex2bin(str_repeat('0', 64)));
     hash_equals('v1=' . $mac, $values['signature'] ?? '');
 }
 
-function reject401(string $body, array $values): never
+function reject401(string $body, array $values, string $resource = 'readings'): never
 {
-    burnHmac($body, $values);
+    burnHmac($body, $values, $resource);
     throw new RequestError(401);
 }
 
-function authenticate(array $devices, string $body, int $now): string
+function authenticate(array $devices, string $body, int $now, string $resource = 'readings'): string
 {
     $values = [];
     foreach (SIGNED_HEADERS as $field => [$name, $pattern]) {
@@ -56,7 +56,7 @@ function authenticate(array $devices, string $body, int $now): string
     }
     foreach (SIGNED_HEADERS as $field => [$name, $pattern]) {
         if (!preg_match($pattern, $values[$field])) {
-            reject401($body, $values);
+            reject401($body, $values, $resource);
         }
     }
     $name = $values['device'];
@@ -64,16 +64,16 @@ function authenticate(array $devices, string $body, int $now): string
     $keys = $device['keys'] ?? null;
     if (($device['enabled'] ?? false) !== true || !is_array($keys) || !array_is_list($keys)
         || count($keys) < 1 || count($keys) > 2 || abs($now - (int)$values['timestamp']) > 300) {
-        reject401($body, $values);
+        reject401($body, $values, $resource);
     }
     // 鍵の形式は署名検証の前に全部確認する。1つでも不正ならダミー計算で401。
     foreach ($keys as $hex) {
         if (!is_string($hex) || !preg_match('/\A[0-9a-f]{64}\z/', $hex)) {
-            reject401($body, $values);
+            reject401($body, $values, $resource);
         }
     }
     $canonical = implode("\n", [
-        'environment-readings-v1', 'POST', 'readings', $name, $values['timestamp'],
+        'environment-' . $resource . '-v1', 'POST', $resource, $name, $values['timestamp'],
         $values['nonce'], strlen($body), hash('sha256', $body),
     ]) . "\n";
     $valid = false;
@@ -136,4 +136,86 @@ function validateReading(string $body, int $now): array
         throw new RequestError(400);
     }
     return array_diff_key($fields, SENSOR_GROUPS[4]);
+}
+
+// 端末イベントの種別。種別を足すときはここへ追加し、種別ごとの detail の
+// 検証関数を用意する。detail は1段のオブジェクトに限る。
+const EVENT_TYPES = ['boot'];
+
+// 起動イベントの detail。リセット理由は esp_reset_reason の値（0〜255）と
+// 端末側の固定説明文、ファーム版数は x.y.z 形式。文字列に ':' を含めない
+// ことで、測定と同じくコロンの総数で重複キーを検出できるようにする。
+function validateBootDetail(object $detail): array
+{
+    $fields = (array)$detail;
+    $reason = $detail->reset_reason ?? null;
+    $text = $detail->reset_reason_text ?? null;
+    $version = $detail->firmware_version ?? null;
+    if (count($fields) !== 3 || !is_int($reason) || $reason < 0 || $reason > 255
+        || !is_string($text) || !preg_match('/\A[^:\x00-\x1F\x7F]{1,64}\z/u', $text)
+        || !is_string($version) || strlen($version) > 32
+        || !preg_match('/\A[0-9]+\.[0-9]+\.[0-9]+\z/', $version)) {
+        throw new RequestError(400);
+    }
+    return ['reset_reason' => $reason, 'reset_reason_text' => $text,
+            'firmware_version' => $version];
+}
+
+function validateEvent(string $body, int $now): array
+{
+    try {
+        $event = json_decode($body, false, 4, JSON_THROW_ON_ERROR);
+    } catch (JsonException) {
+        throw new RequestError(400);
+    }
+    $occurred = $event->occurred_at ?? null;
+    $type = $event->event_type ?? null;
+    $detail = $event->detail ?? null;
+    if (!is_object($event) || count((array)$event) !== 3
+        || !is_int($occurred) || abs($now - $occurred) > MEASURED_AT_TOLERANCE_SECONDS
+        || !is_string($type) || !in_array($type, EVENT_TYPES, true)
+        || !is_object($detail)) {
+        throw new RequestError(400);
+    }
+    $detail = match ($type) {
+        'boot' => validateBootDetail($detail),
+        default => throw new RequestError(400),
+    };
+    // 検証済みの detail は文字列に ':' を含まないため、コロンは区切りの
+    // 分（最上位3組＋detail の組数）だけになる。デコードで潰れた重複も拒否する。
+    if (substr_count($body, ':') !== 3 + count($detail)) {
+        throw new RequestError(400);
+    }
+    return ['occurred_at' => $occurred, 'event_type' => $type, 'detail' => $detail];
+}
+
+// SGP30 ベースラインの受け付け。本文の形で保存と取得を区別する。
+// 保存: {"eco2_code":N,"tvoc_code":N}（どちらも0〜65535の整数）。
+// 取得: {}（空のオブジェクト）。それ以外の形はすべて拒否する。
+// 対象センサーは sgp30 固定で、本文には含めない。
+function validateBaseline(string $body): array
+{
+    try {
+        $request = json_decode($body, false, 4, JSON_THROW_ON_ERROR);
+    } catch (JsonException) {
+        throw new RequestError(400);
+    }
+    if (!is_object($request)) {
+        throw new RequestError(400);
+    }
+    $fields = (array)$request;
+    if ($fields === []) {
+        if (substr_count($body, ':') !== 0) {
+            throw new RequestError(400);
+        }
+        return ['fetch' => true];
+    }
+    $eco2 = $request->eco2_code ?? null;
+    $tvoc = $request->tvoc_code ?? null;
+    if (count($fields) !== 2 || !is_int($eco2) || $eco2 < 0 || $eco2 > 65535
+        || !is_int($tvoc) || $tvoc < 0 || $tvoc > 65535
+        || substr_count($body, ':') !== 2) {
+        throw new RequestError(400);
+    }
+    return ['fetch' => false, 'eco2_code' => $eco2, 'tvoc_code' => $tvoc];
 }

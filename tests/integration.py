@@ -22,7 +22,7 @@ CODES = {400: "invalid_request", 401: "authentication_failed", 409: "reading_con
 
 def sql(statement):
     command = COMPOSE + ["exec", "-T", "db", "sh", "-ec",
-                         'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -N -B -utester example']
+                         'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql --default-character-set=utf8mb4 -N -B -utester example']
     output = subprocess.check_output(command, input="SET time_zone='+00:00';\n" + statement, text=True)
     return [line.split("\t") for line in output.splitlines()]
 
@@ -34,14 +34,20 @@ def sample():
                 sgp30_eco2_ppm=467, sgp30_raw_h2=65432, sgp30_raw_ethanol=54321, error_flags=0)
 
 
-def sign(body, device=DEVICE, key=KEY, timestamp=None, nonce=None):
+def sign(body, device=DEVICE, key=KEY, timestamp=None, nonce=None, resource="readings"):
     stamp = str(int(time.time()) if timestamp is None else timestamp)
     nonce = nonce or secrets.token_hex(16)
     digest = hashlib.sha256(body).hexdigest()
-    message = f"environment-readings-v1\nPOST\nreadings\n{device}\n{stamp}\n{nonce}\n{len(body)}\n{digest}\n"
+    message = f"environment-{resource}-v1\nPOST\n{resource}\n{device}\n{stamp}\n{nonce}\n{len(body)}\n{digest}\n"
     signature = hmac.digest(key, message.encode("ascii"), "sha256").hex()
     return {"Content-Type": "application/json", "X-Device-Id": device,
             "X-Request-Timestamp": stamp, "X-Request-Nonce": nonce, "X-Request-Signature": "v1=" + signature}
+
+
+def event_sample():
+    return {"occurred_at": int(time.time()) - 30, "event_type": "boot",
+            "detail": {"reset_reason": 1, "reset_reason_text": "電源投入",
+                       "firmware_version": "1.4.0"}}
 
 
 _schema_loaded = False
@@ -60,10 +66,11 @@ class Integration(unittest.TestCase):
         load_schema()
 
     def setUp(self):
-        sql("DELETE FROM sensor_readings; DELETE FROM sensors; DELETE FROM devices;")
+        sql("DELETE FROM sensor_readings; DELETE FROM events;"
+            " DELETE FROM sensor_baselines; DELETE FROM sensors; DELETE FROM devices;")
         self.row = sample()
 
-    def request(self, path, expected, body=None, headers=None):
+    def request(self, path, expected, body=None, headers=None, ok_only=False):
         conn = http.client.HTTPConnection(os.environ["TEST_ADDRESS"], timeout=15)
         try:
             conn.request("GET" if body is None else "POST", path, body, headers or {})
@@ -85,7 +92,10 @@ class Integration(unittest.TestCase):
                 self.assertEqual(value["error"]["code"], CODES[expected])
                 self.assertNotRegex(value["error"]["message"], r"SQL|/|Exception|PDO")
             elif body is not None:
-                self.assertEqual(value, {"ok": True})
+                if ok_only:
+                    self.assertTrue(value.get("ok"))
+                else:
+                    self.assertEqual(value, {"ok": True})
             return value
         finally:
             conn.close()
@@ -96,6 +106,91 @@ class Integration(unittest.TestCase):
 
     def data(self, query="", expected=200):
         return self.request("/data.php" + query, expected, headers={"Authorization": VIEWER})
+
+    def post_event(self, expected=200, event=None, **options):
+        body = json.dumps(event_sample() if event is None else event,
+                          ensure_ascii=False).encode()
+        return self.request("/events.php", expected, body, sign(body, resource="events", **options))
+
+    def test_boot_event(self):
+        """起動イベントの受理・保存・版数更新、同一内容の再送と相違の409"""
+        event = event_sample()
+        self.post_event(event=event)
+        rows = sql("SELECT device_id,UNIX_TIMESTAMP(occurred_at),event_type,detail FROM events")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][:3], ["1", str(event["occurred_at"]), "boot"])
+        self.assertEqual(json.loads(rows[0][3]), event["detail"])
+        self.assertEqual(sql("SELECT firmware_version FROM devices"), [["1.4.0"]])
+        self.assertIsNotNone(self.data()["last_received_at"])
+        # 同じ内容の再送（再署名）は保存し直さない。
+        self.post_event(event=event)
+        self.assertEqual(sql("SELECT COUNT(*) FROM events"), [["1"]])
+        # 同じ起動時刻・種別で内容が違えば409で、版数も更新しない。
+        other = event_sample()
+        other["occurred_at"] = event["occurred_at"]
+        other["detail"] = dict(event["detail"], firmware_version="1.4.1")
+        self.post_event(409, event=other)
+        self.assertEqual(sql("SELECT firmware_version FROM devices"), [["1.4.0"]])
+        # GET は拒否する。
+        self.request("/events.php", 400)
+        # 認証失敗と形式不正。
+        self.post_event(401, event=event, key=secrets.token_bytes(32))
+        base = event_sample()
+        for bad in (
+            dict(base, event_type="reboot"),
+            dict(base, occurred_at=int(time.time()) - 86400),
+            dict(base, occurred_at=int(time.time()) + 86400),
+            {k: v for k, v in base.items() if k != "detail"},
+            dict(base, extra=0),
+            dict(base, detail=dict(base["detail"], firmware_version="1.4")),
+            dict(base, detail=dict(base["detail"], reset_reason=256)),
+            dict(base, detail=dict(base["detail"], reset_reason_text="a:b")),
+            dict(base, detail={"reset_reason": 1, "reset_reason_text": "電源投入"}),
+            dict(base, detail=["boot"]),
+        ):
+            with self.subTest(bad=bad):
+                self.post_event(400, event=bad)
+
+    def post_baseline(self, expected=200, payload=None, **options):
+        body = json.dumps({} if payload is None else payload, ensure_ascii=False).encode()
+        return self.request("/baseline.php", expected, body,
+                            sign(body, resource="baseline", **options), ok_only=True)
+
+    def test_baseline(self):
+        """ベースラインの保存判定（3%以上で更新）と配布（7日以内）、認証と形式の拒否"""
+        # 未保存なら配らない。
+        self.assertIsNone(self.post_baseline()["baseline"])
+        # 初回は必ず保存する。
+        self.assertTrue(self.post_baseline(
+            payload={"eco2_code": 35000, "tvoc_code": 34000})["stored"])
+        self.assertEqual(sql("SELECT eco2_code,tvoc_code FROM sensor_baselines"),
+                         [["35000", "34000"]])
+        got = self.post_baseline()["baseline"]
+        self.assertEqual((got["eco2_code"], got["tvoc_code"]), (35000, 34000))
+        self.assertLess(abs(time.time() - got["saved_at"]), 120)
+        # どちらも3%未満の変化なら保存しない。
+        self.assertFalse(self.post_baseline(
+            payload={"eco2_code": 35100, "tvoc_code": 34100})["stored"])
+        self.assertEqual(sql("SELECT eco2_code,tvoc_code FROM sensor_baselines"),
+                         [["35000", "34000"]])
+        # 片方だけでも3%以上（35000の3%は1050）変われば組で更新する。
+        self.assertTrue(self.post_baseline(
+            payload={"eco2_code": 36050, "tvoc_code": 34100})["stored"])
+        self.assertEqual(sql("SELECT eco2_code,tvoc_code FROM sensor_baselines"),
+                         [["36050", "34100"]])
+        # 保存から7日を超えた値は配らず、6日なら配る。
+        sql("UPDATE sensor_baselines SET saved_at = UTC_TIMESTAMP() - INTERVAL 8 DAY")
+        self.assertIsNone(self.post_baseline()["baseline"])
+        sql("UPDATE sensor_baselines SET saved_at = UTC_TIMESTAMP() - INTERVAL 6 DAY")
+        self.assertEqual(self.post_baseline()["baseline"]["eco2_code"], 36050)
+        # 認証失敗と形式不正。
+        self.post_baseline(401, payload={"eco2_code": 1, "tvoc_code": 2},
+                           key=secrets.token_bytes(32))
+        for bad in ({"eco2_code": 65536, "tvoc_code": 1}, {"eco2_code": 1},
+                    {"eco2_code": 1, "tvoc_code": 2, "extra": 0},
+                    {"eco2_code": "1", "tvoc_code": 2}, {"fetch": True}, [1, 2]):
+            with self.subTest(bad=bad):
+                self.post_baseline(400, payload=bad)
 
     def test_timeset(self):
         """完全一致の時刻合わせだけが401で状態不変"""
@@ -337,7 +432,8 @@ class ApacheDeployment(unittest.TestCase):
         load_schema()
 
     def setUp(self):
-        sql("DELETE FROM sensor_readings; DELETE FROM sensors; DELETE FROM devices;")
+        sql("DELETE FROM sensor_readings; DELETE FROM events;"
+            " DELETE FROM sensor_baselines; DELETE FROM sensors; DELETE FROM devices;")
         self.row = sample()
 
     def apache(self, path, expected, body=None, headers=None):
@@ -362,6 +458,24 @@ class ApacheDeployment(unittest.TestCase):
         self.assertIn(b"latest", self.apache("/data.php", 200, headers={"Authorization": VIEWER}))
         self.assertTrue(self.apache("/dashboard.js", 200, headers={"Authorization": VIEWER}))
         self.assertTrue(self.apache("/style.css", 200, headers={"Authorization": VIEWER}))
+
+    def test_events_bypasses_basic(self):
+        """events.php も Basic 例外で PHP に届き、署名で認証する"""
+        body = json.dumps(event_sample(), ensure_ascii=False).encode()
+        result = self.apache("/events.php", 200, body, sign(body, resource="events"))
+        self.assertEqual(json.loads(result), {"ok": True})
+        self.assertEqual(sql("SELECT COUNT(*) FROM events"), [["1"]])
+        self.assertEqual(sql("SELECT firmware_version FROM devices"), [["1.4.0"]])
+
+    def test_baseline_bypasses_basic(self):
+        """baseline.php も Basic 例外で PHP に届き、署名で認証する"""
+        body = b"{}"
+        result = self.apache("/baseline.php", 200, body, sign(body, resource="baseline"))
+        self.assertEqual(json.loads(result), {"ok": True, "baseline": None})
+        body = json.dumps({"eco2_code": 35000, "tvoc_code": 34000}).encode()
+        result = self.apache("/baseline.php", 200, body, sign(body, resource="baseline"))
+        self.assertEqual(json.loads(result), {"ok": True, "stored": True})
+        self.assertEqual(sql("SELECT COUNT(*) FROM sensor_baselines"), [["1"]])
 
     def test_readings_bypasses_basic(self):
         """readings.php は Basic 例外でも PHP に届き、署名で認証する"""

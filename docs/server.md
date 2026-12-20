@@ -5,7 +5,7 @@ PHP 8.3 以上（PDO、pdo_mysql）と MySQL 8 を使う。Composer、外部フ�
 ## 公開前の準備
 
 1. HTTPS が使え、公開ディレクトリを選べる環境を用意する。共有サーバーでも以下の相対配置を保ち、公開ルートを `server/public/` に向ける。サブパスで公開するときも公開対象はこのディレクトリの中だけに絞る。リポジトリ全体を公開しない。
-2. 専用の空の DB に管理用アカウントで [schema.sql](../server/schema.sql) を1回適用する。管理画面の SQL インポートも使える。アプリ用ユーザーには devices と sensors の SELECT・INSERT・UPDATE、sensor_readings の SELECT・INSERT、互換ビュー readings の SELECT を付与する。実テーブルは InnoDB、utf8mb4。既存DBの移行は [migrations/20261220-schema-b.sql](../server/migrations/20261220-schema-b.sql) を管理用アカウントで1回適用する。PHP は接続ごとに MySQL のセッションを UTC に設定する。
+2. 専用の空の DB に管理用アカウントで [schema.sql](../server/schema.sql) を1回適用する。管理画面の SQL インポートも使える。アプリ用ユーザーには devices と sensors の SELECT・INSERT・UPDATE、sensor_readings の SELECT・INSERT、events と sensor_baselines の SELECT・INSERT（sensor_baselines は UPDATE も）、互換ビュー readings の SELECT を付与する。実テーブルは InnoDB、utf8mb4。既存DBの移行は [migrations/20261220-schema-b.sql](../server/migrations/20261220-schema-b.sql)、[migrations/20261220-events.sql](../server/migrations/20261220-events.sql)、[migrations/20261220-baseline.sql](../server/migrations/20261220-baseline.sql) を管理用アカウントで順に1回ずつ適用する。PHP は接続ごとに MySQL のセッションを UTC に設定する。
 3. [config.example.php](../server/config.example.php) を**公開領域外**の `server/config.php` に複製する。実設定はリポジトリに登録しない。別の非公開ディレクトリに置く場合は PHP に渡す環境変数 `ENV_LOGGER_CONFIG` にそのファイルの絶対パスを指定する。設定と Basic 認証のパスワードファイルは PHP や Web サーバーの必要な実行者だけが読める権限にする。
 4. 設定の `db` に MySQL 用 DSN（`mysql:host=example.com;dbname=example;charset=utf8mb4` など）、ユーザー名、パスワードを指定する。すべて空欄不可。設定は出力を伴わない PHP の配列とする。未配置、不正な設定、DB 接続・保存失敗は詳細なしの500となる。
 5. `devices` のキーに [契約](api.md) に合う端末名を設定する。`device_id` は端末ごとに異なる整数 1〜65535、`enabled` は真偽値。端末専用の乱数を下記のように非公開の環境で生成し、小文字16進のまま `keys` 配列の1要素と端末側に設定する。秘密値を共有ログや履歴に記録しない。準備後に `enabled` を true にする。
@@ -24,6 +24,8 @@ server/
   src/                 非公開
   public/              この下だけが /env/ に対応
     readings.php       端末送信と時刻合わせ
+    events.php         端末イベントの受信
+    baseline.php       SGP30 ベースラインの保存・取得
     index.php          閲覧
     data.php           閲覧データ
     dashboard.js
@@ -34,7 +36,7 @@ server/
 
 - Web サーバーで平文接続を拒否し、TLS 接続時に限り CGI 変数 `HTTPS` を `on` または `1` にする。TLS 終端が別の場合も信頼できる Web サーバー側で設定する。PHP は転送ヘッダーを参照しない。`allow_http_for_tests` は既定 false。隔離したローカル統合試験専用で、**本番で true にすることは禁止**。
 - 端末認証の 401 は本文と形式を一律にし、認証の早い段階で失敗する場合もダミー鍵で HMAC を1回計算してから返す。ただし DB アクセスは認証成功後だけに行われるなど処理経路の差は残るため、応答時間の差を完全になくすものではない。署名の偽造には使えない前提で、過剰な期待をしないこと。
-- 閲覧ディレクトリ全体を Basic 認証下に置き、公開ディレクトリ直下の `readings.php` だけを例外にする。Web サーバーでパスワードを照合し、成功した利用者を `REMOTE_USER` として PHP へ渡す。未設定・空なら閲覧 PHP は401で停止する。未検証の Authorization からも作られ得る `PHP_AUTH_USER` は認証に使わない。利用者を示す任意の HTTP ヘッダーを転送しない。
+- 閲覧ディレクトリ全体を Basic 認証下に置き、公開ディレクトリ直下の `readings.php`、`events.php`、`baseline.php` だけを例外にする。Web サーバーでパスワードを照合し、成功した利用者を `REMOTE_USER` として PHP へ渡す。未設定・空なら閲覧 PHP は401で停止する。未検証の Authorization からも作られ得る `PHP_AUTH_USER` は認証に使わない。利用者を示す任意の HTTP ヘッダーを転送しない。
 - ディレクトリ一覧を無効にし、`index.php` を既定にする。`display_errors=Off` を PHP 設定で指定する。Web サーバー、PHP の `post_max_size` は4096バイトの本文を通せるようにする。手前で拒否する場合も POST のエラー JSON と GMT の Date を維持し、応答の置換やキャッシュを避ける。重複した署名ヘッダーは手前で拒否する。
 - `detail_log` は既定 false。true のとき成功した端末の数値 ID と測定時刻だけを PHP のエラーログへ出す。Web サーバーなどでも本文、署名、Authorization、鍵を記録しない。ログ・DB の容量とバックアップは設置者が管理する。自動削除はない。10秒間隔では1台あたり1日8,640測定、sensor_readings はセンサー4行ずつで1日34,560行になる。
 
@@ -43,7 +45,7 @@ server/
 Apache 2.4 では、公開領域外に `htpasswd` 等で閲覧用の `.htpasswd` を作る。[.htaccess.example](../server/public/.htaccess.example) を公開ディレクトリ直下の `.htaccess` に複製し、`AuthUserFile` にその絶対パスを指定する。例は HTTPS と一覧禁止を別途設定した上で使う。例のファイル自体は公開不要。
 
 - Basic 認証とファイル認証が使え、`.htaccess` の認証設定が許可されていること（`AllowOverride AuthConfig` など）を確認する。親ディレクトリや管理画面の認証設定と重なる場合は適用範囲を確認する。
-- ディレクトリ全体に `Require valid-user` を適用し、`<Files "readings.php">` 内だけ `Require all granted` で Basic 認証を免除する。照合対象はファイル名だけなので、`GET /env/readings.php?mode=timeset` と署名付き `POST /env/readings.php` はどちらも PHP に届く。時刻合わせの判定と署名の検証は PHP が行う。**同名ファイルも例外になるため、サブディレクトリに別の `readings.php` を置かない。**
+- ディレクトリ全体に `Require valid-user` を適用し、`<Files "readings.php">`、`<Files "events.php">`、`<Files "baseline.php">` 内だけ `Require all granted` で Basic 認証を免除する。照合対象はファイル名だけなので、`GET /env/readings.php?mode=timeset` と署名付き POST はどれも PHP に届く。時刻合わせの判定と署名の検証は PHP が行う。**同名ファイルも例外になるため、サブディレクトリに別の同名ファイルを置かない。**
 - LiteSpeed ではプランや構成によって利用できる設定が異なる。`<Files>` 内の `Require all granted` で Basic 認証を免除できるか提供元に確認する。適用できない場合は管理画面か提供元で同じ保護範囲を設定し、静的ファイルも含めて確認できるまで公開しない。
 - CGI・PHP-FPM では Web サーバーの認証成功後に限り `REMOTE_USER` が PHP に渡るか確認する。実サーバーでの受け渡しは未確認。空のままなら画面は401で閉じる。提供元に認証結果の引き渡しを確認し、`CGIPassAuth` 等による Authorization の転送や `PHP_AUTH_USER` で代用しない。
 

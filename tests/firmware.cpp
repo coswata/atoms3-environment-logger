@@ -1,6 +1,8 @@
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include "baseline.hpp"
+#include "boot_event.hpp"
 #include "display_color.hpp"
 #include "failure_log.hpp"
 #include "i2c_recovery.hpp"
@@ -341,4 +343,44 @@ int main() {
         assert(!resendExpired(rec, 1800000000 - kMaxResendAgeSec));
         assert(resendExpired(rec, 1800000000 - kMaxResendAgeSec - 1));
     }
+
+    // 起動イベント: リソース別の正規化文字列、送信先パス、本文。
+    const std::string eventCanonical = upload_auth::canonicalFor(
+        "events", "example-device", "1800000001",
+        upload_auth::hexLower(nonce, sizeof(nonce)), body.size(), hash);
+    assert(eventCanonical == "environment-events-v1\nPOST\nevents\nexample-device\n"
+        "1800000001\n" + upload_auth::hexLower(nonce, sizeof(nonce)) + "\n"
+        + std::to_string(body.size()) + "\n" + hash + "\n");
+    assert(upload_auth::eventsPath("/env/readings.php") == "/env/events.php");
+    assert(upload_auth::eventsPath("/readings.php") == "/events.php");
+    assert(upload_auth::baselinePath("/env/readings.php") == "/env/baseline.php");
+    assert(upload_client::bootEventJson(1800000000, 1, "電源投入", "1.4.0")
+           == "{\"occurred_at\":1800000000,\"event_type\":\"boot\",\"detail\":"
+              "{\"reset_reason\":1,\"reset_reason_text\":\"電源投入\","
+              "\"firmware_version\":\"1.4.0\"}}");
+    // ベースライン: 保存本文と、取得・保存の応答解釈。
+    assert(upload_client::baselineSaveJson(35000, 34000)
+           == "{\"eco2_code\":35000,\"tvoc_code\":34000}");
+    assert(upload_client::baselineFetchJson() == "{}");
+    uint16_t baseEco2 = 0, baseTvoc = 0;
+    int64_t baseSaved = 0;
+    assert(upload_client::parseBaselineResponse(
+               "{\"ok\":true,\"baseline\":{\"eco2_code\":35000,\"tvoc_code\":34000,"
+               "\"saved_at\":1800000000}}", baseEco2, baseTvoc, baseSaved)
+           == upload_client::BaselineParse::Got);
+    assert(baseEco2 == 35000 && baseTvoc == 34000 && baseSaved == 1800000000);
+    assert(upload_client::parseBaselineResponse("{\"ok\":true,\"baseline\":null}",
+               baseEco2, baseTvoc, baseSaved) == upload_client::BaselineParse::None);
+    assert(upload_client::parseBaselineResponse("{\"ok\":true}",
+               baseEco2, baseTvoc, baseSaved) == upload_client::BaselineParse::Invalid);
+    assert(upload_client::parseBaselineResponse(
+               "{\"ok\":true,\"baseline\":{\"eco2_code\":65536,\"tvoc_code\":1,"
+               "\"saved_at\":1}}", baseEco2, baseTvoc, baseSaved)
+           == upload_client::BaselineParse::Invalid);
+    bool storedFlag = false;
+    assert(upload_client::parseStoredResponse("{\"ok\":true,\"stored\":true}", storedFlag)
+           && storedFlag);
+    assert(upload_client::parseStoredResponse("{\"ok\":true,\"stored\":false}", storedFlag)
+           && !storedFlag);
+    assert(!upload_client::parseStoredResponse("{\"ok\":true}", storedFlag));
 }
