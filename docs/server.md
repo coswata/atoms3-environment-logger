@@ -6,8 +6,10 @@ PHP 8.3 以上（PDO、pdo_mysql）と MySQL 8 を使う。Composer、外部フ�
 
 1. HTTPS が使え、公開ディレクトリを選べる環境を用意する。共有サーバーでも以下の相対配置を保ち、公開ルートを `server/public/` に向ける。サブパスで公開するときも公開対象はこのディレクトリの中だけに絞る。リポジトリ全体を公開しない。
 2. 専用の空の DB に管理用アカウントで [schema.sql](../server/schema.sql) を1回適用する。管理画面の SQL インポートも使える。アプリ用ユーザーには devices と sensors の SELECT・INSERT・UPDATE、sensor_readings の SELECT・INSERT、events と sensor_baselines の SELECT・INSERT（sensor_baselines は UPDATE も）、互換ビュー readings の SELECT を付与する。実テーブルは InnoDB、utf8mb4。既存DBの移行は [migrations/20261220-schema-b.sql](../server/migrations/20261220-schema-b.sql)、[migrations/20261220-events.sql](../server/migrations/20261220-events.sql)、[migrations/20261220-baseline.sql](../server/migrations/20261220-baseline.sql) を管理用アカウントで順に1回ずつ適用する。PHP は接続ごとに MySQL のセッションを UTC に設定する。
+   - DB を他のプロジェクトと共用する場合は、テーブル名とビュー名の先頭にプロジェクトごとの接頭辞を付けた状態で schema.sql を適用し（schema.sql 自体は接頭辞なしが正本。適用時に名前へ接頭辞を付ける）、権限も接頭辞つきの名前に対して付与する。設定の `table_prefix` に同じ接頭辞を指定する（後述）。
 3. [config.example.php](../server/config.example.php) を**公開領域外**の `server/config.php` に複製する。実設定はリポジトリに登録しない。別の非公開ディレクトリに置く場合は PHP に渡す環境変数 `ENV_LOGGER_CONFIG` にそのファイルの絶対パスを指定する。設定と Basic 認証のパスワードファイルは PHP や Web サーバーの必要な実行者だけが読める権限にする。
 4. 設定の `db` に MySQL 用 DSN（`mysql:host=example.com;dbname=example;charset=utf8mb4` など）、ユーザー名、パスワードを指定する。すべて空欄不可。設定は出力を伴わない PHP の配列とする。未配置、不正な設定、DB 接続・保存失敗は詳細なしの500となる。
+   - `table_prefix` は DB 共用時のテーブル接頭辞で、既定は空（接頭辞なし）。使う場合は英数字とアンダースコアだけの値を指定する（例 `envlog_`）。それ以外の文字を含む値は設定エラーとして500になる。DB 側のテーブル・ビュー名と一致していないと保存・閲覧は失敗する。
 5. `devices` のキーに [契約](api.md) に合う端末名を設定する。`device_id` は端末ごとに異なる整数 1〜65535、`enabled` は真偽値。端末専用の乱数を下記のように非公開の環境で生成し、小文字16進のまま `keys` 配列の1要素と端末側に設定する。秘密値を共有ログや履歴に記録しない。準備後に `enabled` を true にする。
 6. `display_timezone` は既定の `UTC` または `Asia/Tokyo` などのタイムゾーン名を指定する。DB の時刻や集計区間は常に UTC。サーバーと DB の時計を正しく保つ。
 7. 下記の通信制限と認証を有効にしてから公開し、動作確認する。

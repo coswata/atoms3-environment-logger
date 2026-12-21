@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import time
@@ -14,6 +15,16 @@ import unittest
 
 COMPOSE = ["docker", "compose", "-f", "compose.yaml"]
 DEVICE = "example-device"
+# テーブル接頭辞の検証用。空なら従来どおり接頭辞なしで全件を通す。
+PREFIX = os.environ.get("TEST_TABLE_PREFIX", "")
+_TABLE_NAME = re.compile(r"\b(sensor_readings|sensor_baselines|devices|sensors|events|readings)\b")
+
+
+def add_prefix(statement):
+    """SQL 中のテーブル名だけへ接頭辞を付ける（スキーマ投入にも使う）。"""
+    if not PREFIX:
+        return statement
+    return _TABLE_NAME.sub(lambda match: PREFIX + match.group(1), statement)
 KEY = bytes.fromhex(os.environ["TEST_KEY"])
 VIEWER = "Basic " + base64.b64encode(("viewer:" + os.environ["TEST_VIEWER"]).encode()).decode()
 CODES = {400: "invalid_request", 401: "authentication_failed", 409: "reading_conflict",
@@ -23,7 +34,7 @@ CODES = {400: "invalid_request", 401: "authentication_failed", 409: "reading_con
 def sql(statement):
     command = COMPOSE + ["exec", "-T", "db", "sh", "-ec",
                          'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql --default-character-set=utf8mb4 -N -B -utester example']
-    output = subprocess.check_output(command, input="SET time_zone='+00:00';\n" + statement, text=True)
+    output = subprocess.check_output(command, input="SET time_zone='+00:00';\n" + add_prefix(statement), text=True)
     return [line.split("\t") for line in output.splitlines()]
 
 
@@ -420,6 +431,13 @@ class Integration(unittest.TestCase):
                 "exec", "-T", "-e", "ENV_LOGGER_CONFIG=" + path, "-e", "REQUEST_METHOD=POST",
                 "-e", "HTTP_X_FORWARDED_PROTO=https", "web", "php", "server/public/readings.php"])
             self.assertEqual(json.loads(response)["error"]["code"], CODES[status])
+
+    def test_invalid_table_prefix(self):
+        """接頭辞に使えない文字を含む設定は500で拒否する"""
+        response = subprocess.check_output(COMPOSE + [
+            "exec", "-T", "-e", "ENV_LOGGER_CONFIG=/app/tests/badprefix.php",
+            "-e", "REQUEST_METHOD=POST", "web", "php", "server/public/readings.php"])
+        self.assertEqual(json.loads(response)["error"]["code"], CODES[500])
 
 
 class ApacheDeployment(unittest.TestCase):

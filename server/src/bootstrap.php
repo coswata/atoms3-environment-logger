@@ -65,7 +65,8 @@ function configuration(): array
     } finally {
         ob_end_clean();
     }
-    $config += ['display_timezone' => 'UTC', 'detail_log' => false, 'allow_http_for_tests' => false];
+    $config += ['display_timezone' => 'UTC', 'detail_log' => false, 'allow_http_for_tests' => false,
+                'table_prefix' => ''];
     foreach (['dsn', 'user', 'password'] as $field) {
         $value = $config['db'][$field] ?? null;
         if (!is_string($value) || $value === '') {
@@ -74,6 +75,8 @@ function configuration(): array
     }
     if (!str_starts_with($config['db']['dsn'], 'mysql:')
         || !is_bool($config['allow_http_for_tests']) || !is_bool($config['detail_log'])
+        || !is_string($config['table_prefix'])
+        || !preg_match('/\A[A-Za-z0-9_]*\z/', $config['table_prefix'])
         || !in_array($config['display_timezone'], DateTimeZone::listIdentifiers(), true)
         || !is_array($config['devices'] ?? null)) {
         throw new RuntimeException();

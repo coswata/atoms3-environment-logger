@@ -13,8 +13,10 @@ function dashboard(PDO $db, string $period, ?string $device, int $now): array
     [$duration, $step] = PERIODS[$period];
     $start = $now - $duration + 1;
     $limit = intdiv($duration, $step) + 1;
-    $devices = queryDb($db, 'SELECT device_id, name, UNIX_TIMESTAMP(last_received_at) AS received
-                             FROM devices ORDER BY device_id')->fetchAll();
+    $devicesTable = tableName('devices');
+    $readingsTable = tableName('readings');
+    $devices = queryDb($db, "SELECT device_id, name, UNIX_TIMESTAMP(last_received_at) AS received
+                             FROM $devicesTable ORDER BY device_id")->fetchAll();
     $names = array_column($devices, 'name');
     $device ??= $names[0] ?? null;
     $result = [
@@ -33,7 +35,7 @@ function dashboard(PDO $db, string $period, ?string $device, int $now): array
     $result['last_received_at'] = $selected['received'] === null ? null : (int)$selected['received'];
     $columns = implode(', ', METRICS);
     $latest = queryDb($db, "SELECT UNIX_TIMESTAMP(measured_at) AS measured_at, $columns, error_flags
-        FROM readings WHERE device_id = ? ORDER BY measured_at DESC LIMIT 1", [$id])->fetch();
+        FROM $readingsTable WHERE device_id = ? ORDER BY measured_at DESC LIMIT 1", [$id])->fetch();
     if ($latest !== false) {
         $result['latest'] = array_map(static fn($n) => $n === null ? null : (int)$n, $latest);
     }
@@ -41,7 +43,7 @@ function dashboard(PDO $db, string $period, ?string $device, int $now): array
     // SQL へ展開する列名と数値は固定表からだけ取得。範囲条件は主キーを使える形に保つ。
     $averages = implode(', ', array_map(static fn($field) => "AVG($field) AS $field", METRICS));
     $rows = queryDb($db, "SELECT (UNIX_TIMESTAMP(measured_at) DIV $step) * $step AS bucket, $averages
-        FROM readings WHERE device_id = ? AND measured_at BETWEEN ? AND ?
+        FROM $readingsTable WHERE device_id = ? AND measured_at BETWEEN ? AND ?
         GROUP BY bucket ORDER BY bucket LIMIT $limit",
         [$id, gmdate('Y-m-d H:i:s', $start), gmdate('Y-m-d H:i:s', $now)]);
     foreach ($rows as $row) {

@@ -15,7 +15,7 @@ $now = time();
 $name = authenticate($config['devices'], $body, $now, 'baseline');
 $request = validateBaseline($body);
 $id = $config['devices'][$name]['device_id'];
-$db = connectDb($config['db']);
+$db = connectDb($config);
 if ($request['fetch']) {
     sendJson(200, ['ok' => true, 'baseline' => fetchBaseline($db, $id)]);
 }

@@ -22,6 +22,7 @@ services:
       TEST_KEY: ${TEST_KEY:?}
       NEXT_KEY: ${NEXT_KEY:?}
       TEST_VIEWER: ${TEST_VIEWER:?}
+      TEST_TABLE_PREFIX: ${TEST_TABLE_PREFIX:-}
     volumes:
       # 実設定が手元にあってもコンテナに渡さない。
       - ../server/src:/app/server/src:ro
@@ -43,6 +44,7 @@ services:
       TEST_KEY: ${TEST_KEY:?}
       NEXT_KEY: ${NEXT_KEY:?}
       TEST_VIEWER: ${TEST_VIEWER:?}
+      TEST_TABLE_PREFIX: ${TEST_TABLE_PREFIX:-}
     volumes:
       # .htaccess.example の検証用。公開範囲は server/public だけを複製する。
       - ../server/src:/var/www/src:ro

@@ -23,7 +23,7 @@ $now = time();
 $name = authenticate($config['devices'], $body, $now);
 $row = validateReading($body, $now);
 $id = $config['devices'][$name]['device_id'];
-saveReading(connectDb($config['db']), $id, $name, $row);
+saveReading(connectDb($config), $id, $name, $row);
 if ($config['detail_log']) {
     error_log("受信成功 device_id=$id measured_at=" . $row['measured_at']);
 }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 $key = getenv('TEST_KEY');
 return [
     'allow_http_for_tests' => true,
+    'table_prefix' => getenv('TEST_TABLE_PREFIX') ?: '',
     'db' => [
         'dsn' => 'mysql:host=db;dbname=example;charset=utf8mb4',
         'user' => 'tester',

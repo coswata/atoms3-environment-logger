@@ -8,6 +8,9 @@ return [
         'user' => '',
         'password' => '',
     ],
+    // DB を他プロジェクトと共用するときのテーブル接頭辞（英数字とアンダースコアのみ。例 envlog_）。
+    // テーブルと互換ビューは接頭辞つきの名前で用意する。専用 DB では空のまま。
+    'table_prefix' => '',
     'devices' => [
         'example-device' => [
             'device_id' => 1,

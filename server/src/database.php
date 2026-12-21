@@ -37,6 +37,16 @@ const SENSOR_LAYOUT = [
     ],
 ];
 
+// テーブル接頭辞（既定は空）。connectDb が設定から受け取って差し替える。
+// configuration() は英数字とアンダースコアだけの値しか通さないため、
+// テーブル名として SQL へそのまま埋め込んでよい。
+$GLOBALS['table_prefix'] = '';
+
+function tableName(string $base): string
+{
+    return $GLOBALS['table_prefix'] . $base;
+}
+
 function queryDb(PDO $db, string $sql, array $params = []): PDOStatement
 {
     $statement = $db->prepare($sql);
@@ -46,7 +56,8 @@ function queryDb(PDO $db, string $sql, array $params = []): PDOStatement
 
 function connectDb(array $config): PDO
 {
-    $db = new PDO($config['dsn'], $config['user'], $config['password'], [
+    $GLOBALS['table_prefix'] = $config['table_prefix'] ?? '';
+    $db = new PDO($config['db']['dsn'], $config['db']['user'], $config['db']['password'], [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_EMULATE_PREPARES => false,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -57,27 +68,30 @@ function connectDb(array $config): PDO
 
 function saveReading(PDO $db, int $id, string $name, array $row): void
 {
+    $devices = tableName('devices');
+    $sensors = tableName('sensors');
+    $readings = tableName('sensor_readings');
     $db->beginTransaction();
     try {
         // 端末行の排他ロックで同じ端末の挿入・再送を直列化する。
         // どちらの一意制約で衝突しても対応を検査し、失敗時は受信時刻も戻す。
-        queryDb($db, 'INSERT INTO devices (device_id, name) VALUES (?, ?)
-                      ON DUPLICATE KEY UPDATE device_id = device_id', [$id, $name]);
-        $registered = queryDb($db, 'SELECT name FROM devices WHERE device_id = ? FOR UPDATE', [$id]);
+        queryDb($db, "INSERT INTO $devices (device_id, name) VALUES (?, ?)
+                      ON DUPLICATE KEY UPDATE device_id = device_id", [$id, $name]);
+        $registered = queryDb($db, "SELECT name FROM $devices WHERE device_id = ? FOR UPDATE", [$id]);
         if ($registered->fetchColumn() !== $name) {
             throw new RuntimeException();
         }
         $at = gmdate('Y-m-d H:i:s', $row['measured_at']);
         $names = implode(', ', READING_COLUMNS);
         foreach (SENSOR_LAYOUT as $type => $layout) {
-            queryDb($db, 'INSERT INTO sensors (device_id, sensor_type) VALUES (?, ?)
-                          ON DUPLICATE KEY UPDATE device_id = device_id', [$id, $type]);
+            queryDb($db, "INSERT INTO $sensors (device_id, sensor_type) VALUES (?, ?)
+                          ON DUPLICATE KEY UPDATE device_id = device_id", [$id, $type]);
             $values = array_fill_keys(READING_COLUMNS, null);
             foreach ($layout['fields'] as $column => $field) {
                 $values[$column] = $row[$field];
             }
             $values['error_flags'] = $row['error_flags'] & $layout['error_bits'];
-            $old = queryDb($db, "SELECT $names FROM sensor_readings
+            $old = queryDb($db, "SELECT $names FROM $readings
                                  WHERE device_id = ? AND sensor_type = ? AND measured_at = ?",
                 [$id, $type, $at])->fetch();
             if ($old === false) {
@@ -86,7 +100,7 @@ function saveReading(PDO $db, int $id, string $name, array $row): void
                     $insert[] = $values[$column];
                 }
                 $slots = implode(', ', array_fill(0, count($insert), '?'));
-                queryDb($db, "INSERT INTO sensor_readings
+                queryDb($db, "INSERT INTO $readings
                               (device_id, sensor_type, measured_at, $names) VALUES ($slots)", $insert);
             } else {
                 foreach (READING_COLUMNS as $column) {
@@ -97,7 +111,7 @@ function saveReading(PDO $db, int $id, string $name, array $row): void
                 }
             }
         }
-        queryDb($db, 'UPDATE devices SET last_received_at = UTC_TIMESTAMP() WHERE device_id = ?', [$id]);
+        queryDb($db, "UPDATE $devices SET last_received_at = UTC_TIMESTAMP() WHERE device_id = ?", [$id]);
         $db->commit();
     } catch (Throwable $e) {
         $db->rollBack();
@@ -107,23 +121,25 @@ function saveReading(PDO $db, int $id, string $name, array $row): void
 
 function saveEvent(PDO $db, int $id, string $name, array $event): void
 {
+    $devices = tableName('devices');
+    $events = tableName('events');
     $db->beginTransaction();
     try {
         // saveReading と同じく、端末行の排他ロックで同じ端末の保存を直列化する。
-        queryDb($db, 'INSERT INTO devices (device_id, name) VALUES (?, ?)
-                      ON DUPLICATE KEY UPDATE device_id = device_id', [$id, $name]);
-        $registered = queryDb($db, 'SELECT name FROM devices WHERE device_id = ? FOR UPDATE', [$id]);
+        queryDb($db, "INSERT INTO $devices (device_id, name) VALUES (?, ?)
+                      ON DUPLICATE KEY UPDATE device_id = device_id", [$id, $name]);
+        $registered = queryDb($db, "SELECT name FROM $devices WHERE device_id = ? FOR UPDATE", [$id]);
         if ($registered->fetchColumn() !== $name) {
             throw new RuntimeException();
         }
         $at = gmdate('Y-m-d H:i:s', $event['occurred_at']);
         $json = json_encode($event['detail'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
-        $old = queryDb($db, 'SELECT detail FROM events
-                             WHERE device_id = ? AND occurred_at = ? AND event_type = ?',
+        $old = queryDb($db, "SELECT detail FROM $events
+                             WHERE device_id = ? AND occurred_at = ? AND event_type = ?",
             [$id, $at, $event['event_type']])->fetch();
         if ($old === false) {
-            queryDb($db, 'INSERT INTO events (device_id, occurred_at, event_type, detail)
-                          VALUES (?, ?, ?, ?)', [$id, $at, $event['event_type'], $json]);
+            queryDb($db, "INSERT INTO $events (device_id, occurred_at, event_type, detail)
+                          VALUES (?, ?, ?, ?)", [$id, $at, $event['event_type'], $json]);
         } else {
             // 同じイベントの再送は保存し直さない。内容が違えば409で上書きしない。
             // MySQL の JSON はキー順を正規化するため、連想配列として比較する。
@@ -133,11 +149,11 @@ function saveEvent(PDO $db, int $id, string $name, array $event): void
             }
         }
         if ($event['event_type'] === 'boot') {
-            queryDb($db, 'UPDATE devices SET firmware_version = ?, last_received_at = UTC_TIMESTAMP()
-                          WHERE device_id = ?', [$event['detail']['firmware_version'], $id]);
+            queryDb($db, "UPDATE $devices SET firmware_version = ?, last_received_at = UTC_TIMESTAMP()
+                          WHERE device_id = ?", [$event['detail']['firmware_version'], $id]);
         } else {
-            queryDb($db, 'UPDATE devices SET last_received_at = UTC_TIMESTAMP()
-                          WHERE device_id = ?', [$id]);
+            queryDb($db, "UPDATE $devices SET last_received_at = UTC_TIMESTAMP()
+                          WHERE device_id = ?", [$id]);
         }
         $db->commit();
     } catch (Throwable $e) {
@@ -159,36 +175,39 @@ function baselineChanged(int $old, int $new): bool
 
 function saveBaseline(PDO $db, int $id, string $name, int $eco2, int $tvoc): bool
 {
+    $devices = tableName('devices');
+    $sensors = tableName('sensors');
+    $baselines = tableName('sensor_baselines');
     $db->beginTransaction();
     try {
         // saveReading と同じく、端末行の排他ロックで直列化する。
-        queryDb($db, 'INSERT INTO devices (device_id, name) VALUES (?, ?)
-                      ON DUPLICATE KEY UPDATE device_id = device_id', [$id, $name]);
-        $registered = queryDb($db, 'SELECT name FROM devices WHERE device_id = ? FOR UPDATE', [$id]);
+        queryDb($db, "INSERT INTO $devices (device_id, name) VALUES (?, ?)
+                      ON DUPLICATE KEY UPDATE device_id = device_id", [$id, $name]);
+        $registered = queryDb($db, "SELECT name FROM $devices WHERE device_id = ? FOR UPDATE", [$id]);
         if ($registered->fetchColumn() !== $name) {
             throw new RuntimeException();
         }
-        queryDb($db, 'INSERT INTO sensors (device_id, sensor_type) VALUES (?, ?)
-                      ON DUPLICATE KEY UPDATE device_id = device_id', [$id, 'sgp30']);
-        $old = queryDb($db, 'SELECT eco2_code, tvoc_code FROM sensor_baselines
-                             WHERE device_id = ? AND sensor_type = ? FOR UPDATE',
+        queryDb($db, "INSERT INTO $sensors (device_id, sensor_type) VALUES (?, ?)
+                      ON DUPLICATE KEY UPDATE device_id = device_id", [$id, 'sgp30']);
+        $old = queryDb($db, "SELECT eco2_code, tvoc_code FROM $baselines
+                             WHERE device_id = ? AND sensor_type = ? FOR UPDATE",
             [$id, 'sgp30'])->fetch();
         $stored = false;
         if ($old === false) {
-            queryDb($db, 'INSERT INTO sensor_baselines
+            queryDb($db, "INSERT INTO $baselines
                           (device_id, sensor_type, eco2_code, tvoc_code, saved_at)
-                          VALUES (?, ?, ?, ?, UTC_TIMESTAMP())', [$id, 'sgp30', $eco2, $tvoc]);
+                          VALUES (?, ?, ?, ?, UTC_TIMESTAMP())", [$id, 'sgp30', $eco2, $tvoc]);
             $stored = true;
         } elseif (baselineChanged((int)$old['eco2_code'], $eco2)
             || baselineChanged((int)$old['tvoc_code'], $tvoc)) {
             // どちらかが大きく変わったら、組で新しい値と保存時刻に更新する。
-            queryDb($db, 'UPDATE sensor_baselines SET eco2_code = ?, tvoc_code = ?,
+            queryDb($db, "UPDATE $baselines SET eco2_code = ?, tvoc_code = ?,
                           saved_at = UTC_TIMESTAMP()
-                          WHERE device_id = ? AND sensor_type = ?',
+                          WHERE device_id = ? AND sensor_type = ?",
                 [$eco2, $tvoc, $id, 'sgp30']);
             $stored = true;
         }
-        queryDb($db, 'UPDATE devices SET last_received_at = UTC_TIMESTAMP() WHERE device_id = ?', [$id]);
+        queryDb($db, "UPDATE $devices SET last_received_at = UTC_TIMESTAMP() WHERE device_id = ?", [$id]);
         $db->commit();
         return $stored;
     } catch (Throwable $e) {
@@ -200,10 +219,11 @@ function saveBaseline(PDO $db, int $id, string $name, int $eco2, int $tvoc): boo
 // 保存から7日を超えた値は配らない（古いベースラインは誤差の元になる）。
 function fetchBaseline(PDO $db, int $id): ?array
 {
-    $row = queryDb($db, 'SELECT eco2_code, tvoc_code, UNIX_TIMESTAMP(saved_at) AS saved_at
-                         FROM sensor_baselines
+    $baselines = tableName('sensor_baselines');
+    $row = queryDb($db, "SELECT eco2_code, tvoc_code, UNIX_TIMESTAMP(saved_at) AS saved_at
+                         FROM $baselines
                          WHERE device_id = ? AND sensor_type = ?
-                           AND saved_at >= UTC_TIMESTAMP() - INTERVAL 7 DAY',
+                           AND saved_at >= UTC_TIMESTAMP() - INTERVAL 7 DAY",
         [$id, 'sgp30'])->fetch();
     if ($row === false) {
         return null;

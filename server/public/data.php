@@ -13,7 +13,7 @@ if (!is_string($period) || !isset(PERIODS[$period])
     || array_diff(array_keys($_GET), ['period', 'device'])) {
     throw new RequestError(400);
 }
-$db = connectDb($config['db']);
+$db = connectDb($config);
 // 受信が重なっても現在値、受信時刻、平均を同じスナップショットで読む。
 queryDb($db, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
 $db->beginTransaction();
