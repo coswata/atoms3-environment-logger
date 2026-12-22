@@ -32,6 +32,8 @@ header("Content-Security-Policy: default-src 'self'; base-uri 'none'; frame-ance
   <div class="bar history">
     <h2>推移 <small id="interval"></small></h2>
     <div id="periods" role="group" aria-label="表示期間">
+      <button value="6h" aria-pressed="false">6時間</button>
+      <button value="12h" aria-pressed="false">12時間</button>
       <button value="24h" aria-pressed="true">24時間</button>
       <button value="7d" aria-pressed="false">7日</button>
       <button value="30d" aria-pressed="false">30日</button>

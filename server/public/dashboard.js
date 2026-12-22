@@ -83,7 +83,7 @@ function plot(canvas, series) {
   }
   const format = new Intl.DateTimeFormat('ja-JP', {
     timeZone: data.timezone,
-    ...(period === '24h' ? { hour: '2-digit', minute: '2-digit' } : { month: 'numeric', day: 'numeric' }),
+    ...(['6h', '12h', '24h'].includes(period) ? { hour: '2-digit', minute: '2-digit' } : { month: 'numeric', day: 'numeric' }),
   });
   const ticks = width < 400 ? 3 : 5;
   ctx.fillStyle = '#52676a';

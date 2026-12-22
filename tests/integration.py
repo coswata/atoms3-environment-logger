@@ -394,7 +394,7 @@ class Integration(unittest.TestCase):
         # 同一区間の有効2行、欠測1行。次は全欠測、1区間空けて再開。
         values = []
         for offset, temp in [(0, 100), (10, 301), (20, None), (step, None),
-                             (3 * step, 500), (-(days * 86400), 900)]:
+                             (3 * step, 500), (-int(days * 86400), 900)]:
             # 欠測行は sht3x の失敗ビットだけを立てる。他センサーは値なしでよい。
             pair = "NULL,NULL,1" if temp is None else f"{temp},5000,0"
             values.append(f"(1,'sht3x',FROM_UNIXTIME({base + offset}),{pair})")
@@ -410,6 +410,14 @@ class Integration(unittest.TestCase):
         self.assertEqual([p["bucket"] for p in points], [base, base + step, base + 3 * step])
         self.assertEqual([p["sht3x_temp_c100"] for p in points], [200.5, None, 500])
         self.assertTrue(all(p["scd40_co2_ppm"] is None for p in points))
+
+    def test_6h(self):
+        """6時間は1分平均、欠測を除外"""
+        self.check_period("6h", 60, 0.25, 3)
+
+    def test_12h(self):
+        """12時間は1分平均、欠測を除外"""
+        self.check_period("12h", 60, 0.5, 6)
 
     def test_day(self):
         """24時間は1分平均、欠測を除外"""
