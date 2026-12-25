@@ -1,4 +1,4 @@
-FROM php:8.3-apache@sha256:9e14c660ec07090d1d76cfaeecfe4f17808e661457aeec71b25bbc8d00dcf78d
+FROM php:8.6-apache@sha256:2d32fba858407e43fb6693f2c90054dede2f4277c74380910c4482f4091491ac
 RUN docker-php-ext-install pdo_mysql && a2enmod ssl
 COPY vhost-ssl.conf /etc/apache2/sites-available/staging-ssl.conf
 RUN a2ensite staging-ssl && a2dissite 000-default; a2dissite default-ssl || true
